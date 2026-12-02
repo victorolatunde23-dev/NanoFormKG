@@ -80,10 +80,12 @@ def _find_in_text(text: str, label: str) -> str | None:
     return None
 
 
-def normalize_table(df: pd.DataFrame, paper_id: str | None = None, context: str = "",
+def normalize_table(df: pd.DataFrame, paper_id: str | None = None, context: str | list[str] = "",
                     table_idx: int = 0) -> pd.DataFrame:
     """Convert one raw table into canonical rows. ``context`` (caption / paper text) is used to fill
-    drug/polymer/surfactant/method when the table doesn't have a column for them."""
+    drug/polymer/surfactant/method when the table doesn't have a column for them. A list of contexts
+    is tried in order (e.g. ``[caption, title, abstract]``), so the caption wins over the abstract."""
+    contexts = [context] if isinstance(context, str) else [c for c in context if c]
     mapping = map_headers([str(c) for c in df.columns])
     if not any(c in mapping.values() for c in ("size_nm", "pdi", "zeta_mv", "ee_pct")):
         return pd.DataFrame(columns=FORMULATION_COLUMNS)  # not a formulation/characterisation table
@@ -100,7 +102,7 @@ def normalize_table(df: pd.DataFrame, paper_id: str | None = None, context: str 
         if field not in out.columns or out[field].isna().all():
             # try row text first (e.g. "PLGA-Cur NP"), then table context
             row_vals = df.astype(str).agg(" ".join, axis=1).map(lambda t, lab=label: _find_in_text(t, lab))
-            ctx_val = _find_in_text(context, label) if context else None
+            ctx_val = next((v for v in (_find_in_text(c, label) for c in contexts if c) if v), None)
             out[field] = row_vals.where(row_vals.notna(), ctx_val)
     pid = paper_id or "unknown"
     if "formulation_id" in out.columns:
@@ -114,10 +116,11 @@ def normalize_table(df: pd.DataFrame, paper_id: str | None = None, context: str 
     return out.reindex(columns=FORMULATION_COLUMNS).reset_index(drop=True)
 
 
-def normalize_tables(tables: list[pd.DataFrame], paper_id: str | None = None, context: str = "",
+def normalize_tables(tables: list[pd.DataFrame], paper_id: str | None = None, context: str | list[str] = "",
                      validate: bool = True) -> tuple[pd.DataFrame, pd.DataFrame]:
     """Normalise and validate all tables of a paper. Returns ``(records, validation_report)``."""
-    frames = [normalize_table(t, paper_id, context, i) for i, t in enumerate(tables)]
+    base = [context] if isinstance(context, str) else list(context)
+    frames = [normalize_table(t, paper_id, [t.attrs.get("caption", ""), *base], i) for i, t in enumerate(tables)]
     frames = [f for f in frames if len(f)]
     df = pd.concat(frames, ignore_index=True) if frames else pd.DataFrame(columns=FORMULATION_COLUMNS)
     if validate and len(df):
@@ -133,13 +136,19 @@ def normalize_table_dir(table_dir: str | Path, text_dir: str | Path | None = Non
     groups: dict[str, list[pd.DataFrame]] = {}
     for p in sorted(table_dir.glob("*_t*.csv")):
         pid = p.stem.rsplit("_t", 1)[0]
-        groups.setdefault(pid, []).append(pd.read_csv(p, dtype=str))
+        groups.setdefault(pid, []).append((p, pd.read_csv(p, dtype=str)))
     frames = []
     for pid, tables in groups.items():
-        context = ""
+        title = abstract = ""
         if text_dir and (Path(text_dir) / f"{pid}.json").exists():
-            rec = json.loads((Path(text_dir) / f"{pid}.json").read_text())
-            context = f"{rec.get('title', '')} {rec.get('abstract', '')}"
-        df, _ = normalize_tables(tables, pid, context)
-        frames.append(df)
-    return pd.concat(frames, ignore_index=True) if frames else pd.DataFrame(columns=FORMULATION_COLUMNS)
+            rec = json.loads((Path(text_dir) / f"{pid}.json").read_text(encoding="utf-8"))
+            title, abstract = rec.get("title", ""), rec.get("abstract", "")
+        for idx, (path, table) in enumerate(tables):
+            cap_path = path.with_suffix(".caption.txt")
+            caption = cap_path.read_text(encoding="utf-8") if cap_path.exists() else ""
+            frames.append(normalize_table(table, pid, [caption, title, abstract], idx))
+    frames = [f for f in frames if len(f)]
+    if not frames:
+        return pd.DataFrame(columns=FORMULATION_COLUMNS)
+    df, _ = validate_dataframe(pd.concat(frames, ignore_index=True))
+    return df

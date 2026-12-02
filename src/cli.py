@@ -1,8 +1,8 @@
 """Command-line entry point: ``nanoformkg <command>`` (or ``python -m nanoformkg.cli``).
 
 Commands follow the pipeline order:
-  collect      search Europe PMC and download open-access PDFs          (Stage 1)
-  ingest       PDFs -> text JSON + raw table CSVs                       (Stage 1)
+  collect      search Europe PMC, download open-access full texts (XML) (Stage 1)
+  ingest       PDFs / XML -> text JSON + raw table CSVs                 (Stage 1)
   extract      NER/LLM + table normalisation -> formulations.csv        (Stages 2-3)
   build-graph  formulations.csv -> KG (node-link JSON, Cypher, Neo4j)   (Stage 4)
   embed-kge    KG embeddings (spectral | node2vec | PyKEEN comparison)  (Stage 5)
@@ -39,11 +39,14 @@ def cmd_collect(cfg, args):
 
 
 def cmd_ingest(cfg, args):
-    from .ingestion.pdf_loader import ingest_pdf
-    pdfs = sorted(Path(args.input or cfg.path("raw_pdfs")).glob("*.pdf"))
-    for p in pdfs:
+    from .ingestion.pdf_loader import ingest_file
+    folder = Path(args.input or cfg.path("raw_pdfs"))
+    docs = sorted(list(folder.glob("*.pdf")) + list(folder.glob("*.xml")))
+    if not docs:
+        log.warning("No .pdf or .xml files in %s", folder)
+    for p in docs:
         try:
-            paper, tables = ingest_pdf(p, cfg.path("extracted_text"), cfg.path("extracted_tables"),
+            paper, tables = ingest_file(p, cfg.path("extracted_text"), cfg.path("extracted_tables"),
                                        cfg.get("ingestion.text_backend"), cfg.get("ingestion.table_backends"))
             log.info("%s -> %s (%d tables)", p.name, paper.paper_id, len(tables))
         except Exception as exc:
@@ -250,7 +253,7 @@ def main(argv=None):
     ap.add_argument("--config", help="YAML overriding configs/default.yaml")
     sub = ap.add_subparsers(dest="cmd", required=True)
     s = sub.add_parser("collect"); s.add_argument("--query"); s.add_argument("--max-results", type=int)
-    s = sub.add_parser("ingest"); s.add_argument("--input", help="folder of PDFs")
+    s = sub.add_parser("ingest"); s.add_argument("--input", help="folder of PDFs and/or JATS XML files")
     s = sub.add_parser("extract"); s.add_argument("--backends", help="comma list: rules,scispacy,transformer,llm")
     s = sub.add_parser("build-graph"); s.add_argument("--input"); s.add_argument("--neo4j", action="store_true")
     s = sub.add_parser("embed-kge"); s.add_argument("--method", choices=["spectral", "node2vec", "pykeen"], default="spectral"); s.add_argument("--dim", type=int, default=64)

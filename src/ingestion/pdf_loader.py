@@ -143,7 +143,31 @@ def ingest_pdf(path: str | Path, text_dir: str | Path | None = None, table_dir: 
     if text_dir:
         write_json(paper.to_dict(), Path(text_dir) / f"{paper.paper_id}.json")
     if table_dir:
-        Path(table_dir).mkdir(parents=True, exist_ok=True)
-        for i, t in enumerate(tables):
-            t.to_csv(Path(table_dir) / f"{paper.paper_id}_t{i}.csv", index=False)
+        save_tables(tables, paper.paper_id, table_dir)
     return paper, tables
+
+
+def save_tables(tables: list[pd.DataFrame], paper_id: str, table_dir: str | Path) -> None:
+    """Write ``<paper_id>_tN.csv`` per table, plus ``<paper_id>_tN.caption.txt`` when a caption exists."""
+    table_dir = Path(table_dir)
+    table_dir.mkdir(parents=True, exist_ok=True)
+    for i, t in enumerate(tables):
+        t.to_csv(table_dir / f"{paper_id}_t{i}.csv", index=False)
+        caption = " ".join(filter(None, [t.attrs.get("label"), t.attrs.get("caption")]))
+        if caption:
+            (table_dir / f"{paper_id}_t{i}.caption.txt").write_text(caption, encoding="utf-8")
+
+
+def ingest_file(path: str | Path, text_dir: str | Path | None = None, table_dir: str | Path | None = None,
+                text_backend: str = "pymupdf", table_backends: list[str] | None = None) -> tuple[Paper, list[pd.DataFrame]]:
+    """Ingest a PDF or a JATS XML full text (``.xml``, as saved by ``nanoformkg collect``)."""
+    path = Path(path)
+    if path.suffix.lower() == ".xml":
+        from .jats import parse_jats
+        paper, tables = parse_jats(path)
+        if text_dir:
+            write_json(paper.to_dict(), Path(text_dir) / f"{paper.paper_id}.json")
+        if table_dir:
+            save_tables(tables, paper.paper_id, table_dir)
+        return paper, tables
+    return ingest_pdf(path, text_dir, table_dir, text_backend, table_backends)

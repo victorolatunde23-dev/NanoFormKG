@@ -40,8 +40,8 @@ Heavy dependencies are optional extras, imported only when a stage needs them:
 ## Real-data pipeline
 
 ```bash
-nanoformkg collect --max-results 100      # Europe PMC open-access search + PDF download -> data/raw_pdfs
-nanoformkg ingest                          # text JSON -> data/extracted_text, tables -> data/extracted_tables
+nanoformkg collect --max-results 100      # Europe PMC open-access search + full-text XML -> data/raw_pdfs
+nanoformkg ingest                          # PDFs and/or XML -> data/extracted_text, tables -> data/extracted_tables
 nanoformkg extract --backends rules,llm    # NER + LLM + table normalisation -> data/entities/formulations.csv
 nanoformkg build-graph [--neo4j]           # data/graph/kg.json, kg.cypher (+ Neo4j)
 nanoformkg embed-kge --method pykeen       # TransE/RotatE/ComplEx x 128/256/512 comparison
@@ -81,7 +81,9 @@ NanoFormKG/
 
 ## Stage notes
 
-**1. Ingestion.** PyMuPDF for text (pdfplumber fallback); tables from pdfplumber, camelot and
+**1. Ingestion.** `collect` downloads open-access full texts as JATS XML from Europe PMC's REST
+API (its website PDF links refuse scripts); tables in XML are already structured and their captions
+are kept as context. You can also drop your own PDFs into `data/raw_pdfs`. For PDFs: PyMuPDF for text (pdfplumber fallback); tables from pdfplumber, camelot and
 tabula in the configured order (the first backend that finds tables wins, to avoid duplicates).
 Each paper is stored as `{"paper_id", "title", "abstract", "full_text", ...}`.
 
