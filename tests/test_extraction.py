@@ -78,3 +78,20 @@ def test_empty_cells_and_nan(tmp_path):
     (tmp_path / "P1_t0.csv").write_text("Code,Size (nm),PDI\nF1,150,\n,180,0.2\n", encoding="utf-8")
     df = normalize_table_dir(tmp_path)
     assert list(df.size_nm) == [150.0, 180.0]
+
+
+def test_header_exclusions_and_units():
+    m = map_headers(["Pore size (nm)", "λmax (nm)", "Mw (kDa)", "Hydrodynamic diameter (nm)"])
+    assert list(m.values()) == ["size_nm"] and "Hydrodynamic diameter (nm)" in m
+    raw = pd.DataFrame({"Code": ["A"], "Diameter (µm)": ["0.25"], "EE (%)": ["80"]})
+    out = normalize_table(raw, "p")
+    assert out.loc[0, "size_nm"] == 250
+
+
+def test_size_plausibility():
+    errs = validate_record({"size_nm": 38810})
+    assert errs and "plausible" in errs[0]
+    clean, report = validate_dataframe(pd.DataFrame({"formulation_id": ["a", "b"], "size_nm": [38810.0, 150.0]}))
+    assert math.isnan(clean.loc[0, "size_nm"]) and clean.loc[1, "size_nm"] == 150
+    assert report.loc[0, "formulation_id"] == "a"
+    assert validate_record({"size_nm": 38810}, plausibility=False) == []

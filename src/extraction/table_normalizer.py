@@ -38,6 +38,14 @@ HEADER_PATTERNS: list[tuple[str, re.Pattern]] = [
     ("method", re.compile(r"(method|technique|preparation)", re.I)),
 ]
 
+# Headers that match a canonical pattern but mean something else (checked before accepting a match).
+HEADER_EXCLUDE: dict[str, re.Pattern] = {
+    "size_nm": re.compile(r"(pore|sample|crystal|grain|mesh|wavelength|λ|lambda|absorb|emission|excitation|"
+                          r"molecular|\bmw\b|\bmn\b|thickness|film|cell|step|batch size|population|fragment|bp\b)", re.I),
+    "zeta_mv": re.compile(r"(conductivity|mobility)", re.I),
+    "pdi": re.compile(r"(gpc|sec\b|mw/mn|đ\b)", re.I),  # polymer dispersity from GPC, not DLS PDI
+}
+
 PARSERS = {
     "size_nm": parse_size_nm,
     "pdi": parse_number,
@@ -65,6 +73,9 @@ def map_headers(columns: list[str]) -> dict[str, str]:
             if canonical in used:
                 continue
             if pat.search(str(col)):
+                excl = HEADER_EXCLUDE.get(canonical)
+                if excl is not None and excl.search(str(col)):
+                    continue
                 mapping[col] = canonical
                 used.add(canonical)
                 break
@@ -97,7 +108,10 @@ def normalize_table(df: pd.DataFrame, paper_id: str | None = None, context: str 
     out = pd.DataFrame(index=df.index)
     for raw, canonical in mapping.items():
         series = df[raw]
-        if canonical in PARSERS:
+        if canonical == "size_nm" and re.search(r"[µμu]m\b", str(raw)) and not re.search(r"\bnm\b", str(raw)):
+            # unit given in the header only, e.g. "Diameter (µm)" with bare numbers in the cells
+            out[canonical] = series.map(lambda v: parse_size_nm(f"{_cell_str(v)} µm") if _cell_str(v) else None)
+        elif canonical in PARSERS:
             out[canonical] = series.map(PARSERS[canonical])
         elif canonical in LABEL_FOR:
             out[canonical] = series.map(lambda v, lab=LABEL_FOR[canonical]: normalize(v, lab))
