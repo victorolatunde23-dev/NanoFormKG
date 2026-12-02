@@ -11,6 +11,12 @@ from .rule_ner import RuleBasedNER, extract_property_values
 log = get_logger(__name__)
 
 
+def _is_fatal_api_error(exc: Exception) -> bool:
+    """Errors that will hit every remaining paper: bad credentials, or no API credit left."""
+    code = getattr(exc, "status_code", None)
+    return code in (401, 403) or (code == 400 and "credit balance" in str(exc).lower())
+
+
 class NERPipeline:
     def __init__(self, backends: list[str] | None = None, config=None, llm_complete_fn=None):
         self.backends = backends or ["rules"]
@@ -81,7 +87,7 @@ class NERPipeline:
                 if llm_cache is not None:
                     llm_cache[paper.paper_id] = [f.to_dict() for f in forms]
             except Exception as exc:  # keep the pipeline running on per-paper LLM failures...
-                if getattr(exc, "status_code", None) in (401, 403):
+                if _is_fatal_api_error(exc):
                     raise  # ...but stop at once on bad credentials: every other paper would fail too
                 log.warning("LLM extraction failed for %s: %s", paper.paper_id, exc)
         if not forms:

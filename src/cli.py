@@ -79,7 +79,7 @@ def merge_extractions(tables: pd.DataFrame, texts: pd.DataFrame) -> pd.DataFrame
 def cmd_extract(cfg, args):
     from .extraction.table_normalizer import normalize_table_dir
     from .extraction.validation import validate_dataframe
-    from .ner.pipeline import NERPipeline
+    from .ner.pipeline import NERPipeline, _is_fatal_api_error
     from .schema import Paper
 
     backends = args.backends.split(",") if args.backends else cfg.get("ner.backends")
@@ -97,10 +97,11 @@ def cmd_extract(cfg, args):
         try:
             res = ner.process_paper(paper, _tables_text(cfg.path("extracted_tables"), paper.paper_id), llm_cache)
         except Exception as exc:
-            if getattr(exc, "status_code", None) in (401, 403):
-                sys.exit(f"Anthropic API rejected the credentials ({exc}). Check that ANTHROPIC_API_KEY is set "
-                         "in this terminal to an API key starting with sk-ant-api, and that ANTHROPIC_AUTH_TOKEN "
-                         "is not set. Results so far are cached; rerun the same command after fixing it.")
+            if _is_fatal_api_error(exc):
+                sys.exit(f"Stopping LLM extraction: {exc}\nFor 401/403, check that ANTHROPIC_API_KEY in this "
+                         "terminal is an API key starting with sk-ant-api. For a low credit balance, add credits "
+                         "in the Anthropic Console. Results so far are cached; rerun the same command afterwards "
+                         "and finished papers are skipped.")
             raise
         if llm_cache is not None:
             write_json(llm_cache, cache_path)  # saved after every paper, so an interrupted run resumes

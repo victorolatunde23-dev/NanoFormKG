@@ -134,3 +134,16 @@ def test_llm_auth_error_stops_pipeline():
 
     with pytest.raises(AuthErr):
         NERPipeline(["rules", "llm"], llm_complete_fn=fake).process_paper(Paper("p", abstract=SAMPLE_TEXT))
+
+
+def test_llm_credit_error_stops_pipeline():
+    import pytest
+
+    class CreditErr(Exception):
+        status_code = 400
+
+    def fake(prompt):
+        raise CreditErr("Your credit balance is too low to access the Anthropic API.")
+
+    with pytest.raises(CreditErr):
+        NERPipeline(["rules", "llm"], llm_complete_fn=fake).process_paper(Paper("p", abstract=SAMPLE_TEXT))
