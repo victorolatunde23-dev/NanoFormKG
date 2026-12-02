@@ -1,0 +1,78 @@
+"""Combine NER backends and turn a paper into entities + candidate formulation records."""
+
+from __future__ import annotations
+
+from collections import Counter
+
+from ..schema import Entity, Formulation, Paper
+from ..utils import get_logger
+from .rule_ner import RuleBasedNER, extract_property_values
+
+log = get_logger(__name__)
+
+
+class NERPipeline:
+    def __init__(self, backends: list[str] | None = None, config=None, llm_complete_fn=None):
+        self.backends = backends or ["rules"]
+        self.rule = RuleBasedNER()
+        self._extra = []
+        self.llm = None
+        for b in self.backends:
+            if b == "scispacy":
+                from .scispacy_ner import SciSpacyNER
+                self._extra.append(SciSpacyNER(config.get("ner.scispacy_model") if config else "en_core_sci_sm"))
+            elif b == "transformer":
+                from .transformer_ner import TransformerNER
+                self._extra.append(TransformerNER(config.get("ner.transformer_model") if config else
+                                                  "dmis-lab/biobert-base-cased-v1.2"))
+            elif b == "llm":
+                from .llm_extractor import LLMExtractor
+                kwargs = {}
+                if config is not None and llm_complete_fn is None:
+                    kwargs = {k: config.get(f"ner.llm.{k}") for k in ("model", "effort", "max_tokens")
+                              if config.get(f"ner.llm.{k}") is not None}
+                max_chars = config.get("ner.llm.max_chars", 60000) if config else 60000
+                self.llm = LLMExtractor(complete_fn=llm_complete_fn, max_chars=max_chars, **kwargs)
+
+    def entities(self, text: str) -> list[Entity]:
+        ents = self.rule.extract(text)
+        for backend in self._extra:
+            ents.extend(backend.extract(text))
+        return ents
+
+    def text_formulation(self, paper: Paper, ents: list[Entity]) -> Formulation | None:
+        """Paper-level summary formulation from text: most-mentioned components + first reported values."""
+        def top(label):
+            c = Counter(e.normalized for e in ents if e.label == label and e.normalized)
+            return c.most_common(1)[0][0] if c else None
+
+        drug, polymer = top("DRUG"), top("POLYMER")
+        if not (drug or polymer):
+            return None
+        text = " ".join([paper.abstract or "", paper.full_text or ""]) or paper.title
+        vals = extract_property_values(text)
+        first = {k: v[0] for k, v in vals.items()}
+        return Formulation(formulation_id=f"{paper.paper_id}_text_0", paper_id=paper.paper_id,
+                           drug=drug, polymer=polymer, surfactant=top("SURFACTANT"), method=top("METHOD"),
+                           size_nm=first.get("size_nm"), pdi=first.get("pdi"), zeta_mv=first.get("zeta_mv"),
+                           ee_pct=first.get("ee_pct"), drug_loading_pct=first.get("drug_loading_pct"),
+                           sonication_time_min=first.get("sonication_time_min"), ph=first.get("ph"),
+                           temperature_c=first.get("temperature_c"),
+                           mixing_rate_rpm=first.get("mixing_rate_rpm"), source="text")
+
+    def process_paper(self, paper: Paper) -> dict:
+        text = "\n".join(filter(None, [paper.title, paper.abstract, paper.full_text]))
+        ents = self.entities(text)
+        forms: list[Formulation] = []
+        if self.llm is not None:
+            try:
+                forms.extend(self.llm.extract(text, paper_id=paper.paper_id))
+            except Exception as exc:  # keep the pipeline running on LLM failures
+                log.warning("LLM extraction failed for %s: %s", paper.paper_id, exc)
+        if not forms:
+            f = self.text_formulation(paper, ents)
+            if f:
+                forms.append(f)
+        return {"paper_id": paper.paper_id,
+                "entities": [e.to_dict() for e in ents],
+                "formulations": [f.to_dict() for f in forms]}

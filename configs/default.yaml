@@ -1,0 +1,72 @@
+# NanoFormKG default configuration. Copy and override with --config my.yaml.
+paths:
+  raw_pdfs: data/raw_pdfs
+  extracted_text: data/extracted_text
+  extracted_tables: data/extracted_tables
+  entities: data/entities
+  graph: data/graph
+  embeddings: data/embeddings
+  models: models
+
+collection:
+  source: europepmc            # Europe PMC REST API, open-access subset
+  query: '(nanoparticle OR nanoparticles) AND (PLGA OR chitosan OR PCL OR liposome) AND ("encapsulation efficiency" OR "zeta potential")'
+  max_results: 50
+  open_access_only: true
+
+ingestion:
+  text_backend: pymupdf        # pymupdf | pdfplumber
+  table_backends: [pdfplumber, camelot, tabula]
+
+ner:
+  backends: [rules]            # any of: rules, scispacy, transformer, llm
+  scispacy_model: en_core_sci_sm
+  transformer_model: dmis-lab/biobert-base-cased-v1.2   # or microsoft/BiomedNLP-PubMedBERT-base-uncased-abstract
+  llm:
+    provider: anthropic
+    model: claude-opus-5-5
+    effort: low
+    max_tokens: 4000
+    max_chars: 60000           # text passed to the LLM per paper
+
+graph:
+  neo4j:
+    uri: bolt://localhost:7687
+    user: neo4j
+    password_env: NEO4J_PASSWORD
+
+kge:
+  models: [TransE, RotatE, ComplEx]
+  dims: [128, 256, 512]
+  epochs: 100
+  node2vec:
+    dim: 128
+    walk_length: 20
+    num_walks: 50
+    p: 1.0
+    q: 1.0
+
+chemistry:
+  chemberta_model: seyonec/ChemBERTa-zinc-base-v1
+  use_pubchem: true
+
+prediction:
+  targets: [size_nm, pdi, zeta_mv, ee_pct]
+  models: [random_forest, xgboost, lightgbm, mlp]
+  n_splits: 5
+  random_state: 42
+
+gnn:
+  architectures: [graphsage, gat, gcn]
+  hidden: 64
+  epochs: 200
+  lr: 0.01
+
+rag:
+  embedder: BAAI/bge-large-en-v1.5   # or intfloat/e5-large-v2
+  vector_store: auto                 # auto | faiss | chroma | numpy
+  top_k: 5
+  llm:
+    model: claude-opus-5-5
+    effort: medium
+    max_tokens: 4000

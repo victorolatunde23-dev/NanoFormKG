@@ -1,0 +1,66 @@
+import math
+
+import pandas as pd
+
+from nanoformkg.extraction.table_normalizer import map_headers, normalize_table, normalize_tables
+from nanoformkg.extraction.units import parse_percent, parse_size_nm, parse_value
+from nanoformkg.extraction.validation import validate_dataframe, validate_record
+
+
+def test_parse_value():
+    assert parse_value("152.3 ± 4.1 nm") == (152.3, 4.1, "nm")
+    assert parse_value("−23.5 mV")[0] == -23.5
+    assert parse_size_nm("1.2 µm") == 1200
+    assert parse_percent("0.85") == 85
+    assert parse_percent("85 %") == 85
+    assert parse_value(None) == (None, None, "")
+
+
+def test_map_headers():
+    m = map_headers(["Formulation", "Particle size (nm)", "PDI", "Zeta potential (mV)", "EE (%)",
+                     "Drug amount (mg)", "PLGA (mg)"])
+    assert m["Particle size (nm)"] == "size_nm"
+    assert m["PDI"] == "pdi"
+    assert m["Zeta potential (mV)"] == "zeta_mv"
+    assert m["EE (%)"] == "ee_pct"
+    assert m["Drug amount (mg)"] == "drug_conc_mg"
+    assert m["PLGA (mg)"] == "polymer_conc_mg"
+    assert m["Formulation"] == "formulation_id"
+
+
+def test_normalize_table_with_context():
+    raw = pd.DataFrame({"Batch": ["F1", "F2"], "Size (nm)": ["150.2 ± 3.1", "210 ± 5"],
+                        "PDI": ["0.11", "0.25"], "Zeta (mV)": ["-20.1", "-15"], "EE (%)": ["82.1 ± 1", "70"]})
+    out = normalize_table(raw, "paper1", context="Doxorubicin-loaded PLGA nanoparticles by double emulsion with PVA")
+    assert list(out.formulation_id) == ["paper1_t0_F1", "paper1_t0_F2"]
+    assert out.loc[0, "size_nm"] == 150.2 and out.loc[1, "ee_pct"] == 70
+    assert set(out.drug) == {"Doxorubicin"} and set(out.polymer) == {"PLGA"}
+    assert set(out.method) == {"Double Emulsion"} and set(out.surfactant) == {"PVA"}
+
+
+def test_non_formulation_table_ignored():
+    raw = pd.DataFrame({"Time (h)": ["1", "2"], "Release (%)": ["10", "20"]})
+    assert normalize_table(raw, "p").empty
+
+
+def test_validation_rules():
+    assert validate_record({"size_nm": 100, "pdi": 0.2, "zeta_mv": -30, "ee_pct": 80}) == []
+    errs = validate_record({"size_nm": -5, "pdi": 1.5, "zeta_mv": 120, "ee_pct": 0})
+    assert len(errs) == 4
+    assert validate_record({"size_nm": None, "pdi": float("nan")}) == []
+
+
+def test_validate_dataframe_blanks_bad_cells():
+    df = pd.DataFrame({"size_nm": [100, -1], "pdi": [0.1, 0.2], "zeta_mv": [-10, -10], "ee_pct": [50, 150]})
+    clean, report = validate_dataframe(df)
+    assert len(clean) == 2 and len(report) == 1
+    assert math.isnan(clean.loc[1, "size_nm"]) and math.isnan(clean.loc[1, "ee_pct"])
+    assert clean.loc[1, "pdi"] == 0.2
+    dropped, _ = validate_dataframe(df, drop_invalid_values=False)
+    assert len(dropped) == 1
+
+
+def test_normalize_tables_validates():
+    raw = pd.DataFrame({"Drug": ["Curcumin"], "Polymer": ["PLGA"], "Size (nm)": ["120"], "PDI": ["1.7"]})
+    df, report = normalize_tables([raw], "p")
+    assert len(report) == 1 and math.isnan(df.loc[0, "pdi"])

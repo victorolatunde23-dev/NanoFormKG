@@ -1,0 +1,270 @@
+"""Command-line entry point: ``nanoformkg <command>`` (or ``python -m nanoformkg.cli``).
+
+Commands follow the pipeline order:
+  collect      search Europe PMC and download open-access PDFs          (Stage 1)
+  ingest       PDFs -> text JSON + raw table CSVs                       (Stage 1)
+  extract      NER/LLM + table normalisation -> formulations.csv        (Stages 2-3)
+  build-graph  formulations.csv -> KG (node-link JSON, Cypher, Neo4j)   (Stage 4)
+  embed-kge    KG embeddings (spectral | node2vec | PyKEEN comparison)  (Stage 5)
+  embed-chem   ChemBERTa embeddings for drugs and excipients            (Stage 6)
+  train        fusion features + 5-fold CV benchmark + final models     (Stages 7-8)
+  gnn          GraphSAGE / GAT / GCN link prediction                    (Stage 9)
+  ask          Graph-RAG question answering                             (Stage 10)
+  demo         run everything on SYNTHETIC data                         (all)
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+from pathlib import Path
+
+import pandas as pd
+
+from .config import load_config
+from .utils import get_logger, has_module, read_json, write_json
+
+log = get_logger("nanoformkg")
+
+
+def _formulations_path(cfg) -> Path:
+    return cfg.path("entities") / "formulations.csv"
+
+
+def cmd_collect(cfg, args):
+    from .ingestion.collector import collect
+    collect(args.query or cfg.get("collection.query"), cfg.path("raw_pdfs"),
+            args.max_results or cfg.get("collection.max_results"), cfg.get("collection.open_access_only", True))
+
+
+def cmd_ingest(cfg, args):
+    from .ingestion.pdf_loader import ingest_pdf
+    pdfs = sorted(Path(args.input or cfg.path("raw_pdfs")).glob("*.pdf"))
+    for p in pdfs:
+        try:
+            paper, tables = ingest_pdf(p, cfg.path("extracted_text"), cfg.path("extracted_tables"),
+                                       cfg.get("ingestion.text_backend"), cfg.get("ingestion.table_backends"))
+            log.info("%s -> %s (%d tables)", p.name, paper.paper_id, len(tables))
+        except Exception as exc:
+            log.error("Failed on %s: %s", p.name, exc)
+
+
+def cmd_extract(cfg, args):
+    from .extraction.table_normalizer import normalize_table_dir
+    from .ner.pipeline import NERPipeline
+    from .schema import FORMULATION_COLUMNS, Paper
+
+    backends = args.backends.split(",") if args.backends else cfg.get("ner.backends")
+    ner = NERPipeline(backends, cfg)
+    text_forms, ent_rows = [], []
+    for p in sorted(cfg.path("extracted_text").glob("*.json")):
+        paper = Paper(**{k: v for k, v in read_json(p).items() if k in Paper.__dataclass_fields__})
+        res = ner.process_paper(paper)
+        write_json(res, cfg.path("entities") / f"{paper.paper_id}_entities.json")
+        text_forms += res["formulations"]
+        ent_rows += [{**e, "paper_id": paper.paper_id} for e in res["entities"]]
+    tables = normalize_table_dir(cfg.path("extracted_tables"), cfg.path("extracted_text"))
+    texts = pd.DataFrame(text_forms).reindex(columns=FORMULATION_COLUMNS)
+    # table rows are more precise; keep text/LLM rows only for papers without table rows
+    if len(tables):
+        texts = texts[~texts["paper_id"].isin(set(tables["paper_id"]))]
+    from .extraction.validation import validate_dataframe
+    allf, report = validate_dataframe(pd.concat([tables, texts], ignore_index=True))
+    out = _formulations_path(cfg)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    allf.to_csv(out, index=False)
+    pd.DataFrame(ent_rows).to_csv(cfg.path("entities") / "entities.csv", index=False)
+    report.to_csv(cfg.path("entities") / "validation_report.csv", index=False)
+    log.info("Wrote %d formulations to %s (%d validation issues)", len(allf), out, len(report))
+
+
+def _load_formulations(cfg, path=None) -> pd.DataFrame:
+    p = Path(path) if path else _formulations_path(cfg)
+    if not p.exists():
+        sys.exit(f"{p} not found. Run `nanoformkg extract` or `nanoformkg demo` first.")
+    return pd.read_csv(p)
+
+
+def cmd_build_graph(cfg, args):
+    from .graph.builder import KnowledgeGraphBuilder, save_graph
+    from .graph.neo4j_export import export_to_neo4j, write_cypher
+
+    df = _load_formulations(cfg, args.input)
+    b = KnowledgeGraphBuilder()
+    meta = cfg.path("raw_pdfs") / "metadata.json"
+    if meta.exists():
+        for r in read_json(meta):
+            b.add_paper(str(r["paper_id"]), r.get("title", ""), r.get("doi"), r.get("year"))
+    g = b.add_formulations(df).build()
+    save_graph(g, cfg.path("graph") / "kg.json")
+    write_cypher(g, cfg.path("graph") / "kg.cypher")
+    write_json(b.stats(), cfg.path("graph") / "stats.json")
+    log.info("Graph: %s", json.dumps(b.stats()))
+    if args.neo4j:
+        export_to_neo4j(g, cfg.get("graph.neo4j.uri"), cfg.get("graph.neo4j.user"))
+
+
+def cmd_embed_kge(cfg, args):
+    from .graph.builder import load_graph, without_relations
+    g = load_graph(cfg.path("graph") / "kg.json")
+    g_struct = without_relations(g)  # leakage-free view for property prediction
+    out = cfg.path("embeddings")
+    if args.method == "pykeen":
+        from .kge.pykeen_models import compare_models
+        print(compare_models(g, cfg.get("kge.models"), cfg.get("kge.dims"), cfg.get("kge.epochs"), out))
+        return
+    if args.method == "node2vec":
+        from .kge.node2vec_embed import node2vec_embeddings
+        n2v = cfg.get("kge.node2vec")
+        store = node2vec_embeddings(g_struct, n2v["dim"], n2v["walk_length"], n2v["num_walks"], n2v["p"], n2v["q"])
+    else:
+        from .kge.spectral import spectral_embeddings
+        store = spectral_embeddings(g_struct, args.dim)
+    store.save(out / "kge.pkl")
+    log.info("Saved %s embeddings (%d entities, dim %d)", store.method, len(store.vectors), store.dim)
+
+
+def cmd_embed_chem(cfg, args):
+    from .chemistry.embeddings import ChemicalEmbedder, save_embeddings
+    from .chemistry.smiles import SmilesResolver
+    df = _load_formulations(cfg, args.input)
+    resolver = SmilesResolver(cfg.path("embeddings") / "smiles_cache.json", use_pubchem=cfg.get("chemistry.use_pubchem"))
+    emb = ChemicalEmbedder(args.backend, cfg.get("chemistry.chemberta_model"), resolver)
+    drugs = emb.embed_names(df["drug"].dropna().unique())
+    excip = emb.embed_names(pd.concat([df["polymer"], df["surfactant"]]).dropna().unique())
+    save_embeddings(drugs, cfg.path("embeddings") / "drug_embeddings.pkl")
+    save_embeddings(excip, cfg.path("embeddings") / "excipient_embeddings.pkl")
+    log.info("Saved %d drug and %d excipient embeddings (%s, dim %d)", len(drugs), len(excip), emb.backend, emb.dim)
+
+
+def _featurizer_factory(cfg, use_chem=True, use_kge=True):
+    from .chemistry.embeddings import load_embeddings
+    from .kge.store import EmbeddingStore
+    from .prediction.features import FusionFeaturizer
+    emb_dir = cfg.path("embeddings")
+    chem = {}
+    for f in ("drug_embeddings.pkl", "excipient_embeddings.pkl"):
+        if use_chem and (emb_dir / f).exists():
+            chem.update(load_embeddings(emb_dir / f))
+    kge = EmbeddingStore.load(emb_dir / "kge.pkl") if use_kge and (emb_dir / "kge.pkl").exists() else None
+    return lambda: FusionFeaturizer(chem or None, kge, use_chem=bool(chem), use_kge=kge is not None)
+
+
+def cmd_train(cfg, args):
+    from .prediction.cv import benchmark
+    from .prediction.models import available_models
+    from .prediction.predictor import FormulationPredictor
+    df = _load_formulations(cfg, args.input)
+    models = [m for m in (args.models.split(",") if args.models else cfg.get("prediction.models"))
+              if m in available_models()]
+    targets = cfg.get("prediction.targets")
+    rows = []
+    ablations = {"fusion": (True, True), "experimental_only": (False, False), "chem+exp": (True, False),
+                 "kge+exp": (False, True)} if args.ablation else {"fusion": (True, True)}
+    for name, (c, k) in ablations.items():
+        res = benchmark(df, targets, models, _featurizer_factory(cfg, c, k), cfg.get("prediction.n_splits"),
+                        cfg.get("prediction.random_state"), group_col=args.group_col)
+        res.insert(0, "features", name)
+        rows.append(res)
+    res = pd.concat(rows, ignore_index=True)
+    out = cfg.path("models")
+    out.mkdir(parents=True, exist_ok=True)
+    res.to_csv(out / "cv_results.csv", index=False)
+    pd.set_option("display.width", 200)
+    print(res[["features", "target", "model", "mae_mean", "rmse_mean", "r2_mean"]].round(3).to_string(index=False))
+    best = res[res.features == "fusion"].groupby("model")["r2_mean"].mean().idxmax()
+    pred = FormulationPredictor(_featurizer_factory(cfg)(), best, targets).fit(df)
+    pred.save(out / "predictor.pkl")
+    log.info("Saved final %s predictor to %s", best, out / "predictor.pkl")
+
+
+def cmd_gnn(cfg, args):
+    from .gnn.link_prediction import GNNLinkPredictor
+    from .graph.builder import load_graph
+    g = load_graph(cfg.path("graph") / "kg.json")
+    rows = []
+    for arch in (args.archs.split(",") if args.archs else cfg.get("gnn.architectures")):
+        p = GNNLinkPredictor(arch=arch, hidden=cfg.get("gnn.hidden"), epochs=cfg.get("gnn.epochs"), lr=cfg.get("gnn.lr")).fit(g)
+        rows.append(p.metrics)
+        if args.drug:
+            print(f"[{arch}] top polymers for {args.drug}: {p.rank_polymers(args.drug)}")
+    res = pd.DataFrame(rows)
+    res.to_csv(cfg.path("models") / "gnn_results.csv", index=False)
+    print(res.round(3).to_string(index=False))
+
+
+def build_rag(cfg, use_llm: bool = True):
+    from .graph.builder import load_graph
+    from .rag.embedder import build_embedder
+    from .rag.graphrag import GraphRAG, anthropic_llm
+    from .rag.vector_store import build_vector_store
+    from .schema import Paper
+    g = load_graph(cfg.path("graph") / "kg.json")
+    llm = None
+    if use_llm and has_module("anthropic"):
+        try:
+            llm = anthropic_llm(cfg.get("rag.llm.model"), cfg.get("rag.llm.effort"), cfg.get("rag.llm.max_tokens"))
+        except Exception as exc:
+            log.warning("LLM unavailable (%s); answering with evidence only.", exc)
+    rag = GraphRAG(g, build_embedder(cfg.get("rag.embedder")), build_vector_store(cfg.get("rag.vector_store")),
+                   llm, cfg.get("rag.top_k"))
+    papers = [Paper(**{k: v for k, v in read_json(p).items() if k in Paper.__dataclass_fields__})
+              for p in sorted(cfg.path("extracted_text").glob("*.json"))]
+    rag.index_papers(papers)
+    return rag
+
+
+def cmd_ask(cfg, args):
+    rag = build_rag(cfg, use_llm=not args.no_llm)
+    ans = rag.ask(args.question)
+    print(ans.answer)
+    if len(ans.table):
+        print("\nMatching formulations:\n", ans.table.head(10).to_string(index=False))
+
+
+def cmd_demo(cfg, args):
+    """End-to-end run on SYNTHETIC data written under data/ (clearly labelled as synthetic)."""
+    from .synthetic import make_synthetic_formulations, make_synthetic_papers
+    df = make_synthetic_formulations(args.n)
+    out = _formulations_path(cfg)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    df.to_csv(out, index=False)
+    for p in make_synthetic_papers(df):
+        write_json(p.to_dict(), cfg.path("extracted_text") / f"{p.paper_id}.json")
+    log.warning("DEMO MODE: wrote SYNTHETIC formulations to %s", out)
+    ns = argparse.Namespace
+    cmd_build_graph(cfg, ns(input=None, neo4j=False))
+    cmd_embed_kge(cfg, ns(method="spectral", dim=64))
+    cmd_embed_chem(cfg, ns(input=None, backend="hashed" if args.offline else "auto"))
+    cmd_train(cfg, ns(input=None, models="random_forest,lightgbm,xgboost,mlp", ablation=True, group_col=None))
+    if has_module("torch_geometric"):
+        cmd_gnn(cfg, ns(archs=None, drug="Curcumin"))
+    cmd_ask(cfg, ns(question="Which polymers give the highest encapsulation efficiency for curcumin?",
+                    no_llm=args.offline))
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(prog="nanoformkg", description=__doc__,
+                                 formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--config", help="YAML overriding configs/default.yaml")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    s = sub.add_parser("collect"); s.add_argument("--query"); s.add_argument("--max-results", type=int)
+    s = sub.add_parser("ingest"); s.add_argument("--input", help="folder of PDFs")
+    s = sub.add_parser("extract"); s.add_argument("--backends", help="comma list: rules,scispacy,transformer,llm")
+    s = sub.add_parser("build-graph"); s.add_argument("--input"); s.add_argument("--neo4j", action="store_true")
+    s = sub.add_parser("embed-kge"); s.add_argument("--method", choices=["spectral", "node2vec", "pykeen"], default="spectral"); s.add_argument("--dim", type=int, default=64)
+    s = sub.add_parser("embed-chem"); s.add_argument("--input"); s.add_argument("--backend", choices=["auto", "chemberta", "morgan", "hashed"], default="auto")
+    s = sub.add_parser("train"); s.add_argument("--input"); s.add_argument("--models"); s.add_argument("--ablation", action="store_true"); s.add_argument("--group-col", default=None, help="e.g. paper_id for GroupKFold")
+    s = sub.add_parser("gnn"); s.add_argument("--archs"); s.add_argument("--drug")
+    s = sub.add_parser("ask"); s.add_argument("question"); s.add_argument("--no-llm", action="store_true")
+    s = sub.add_parser("demo"); s.add_argument("--n", type=int, default=400); s.add_argument("--offline", action="store_true", help="no model downloads / API calls")
+    args = ap.parse_args(argv)
+    cfg = load_config(args.config)
+    {"collect": cmd_collect, "ingest": cmd_ingest, "extract": cmd_extract, "build-graph": cmd_build_graph,
+     "embed-kge": cmd_embed_kge, "embed-chem": cmd_embed_chem, "train": cmd_train, "gnn": cmd_gnn,
+     "ask": cmd_ask, "demo": cmd_demo}[args.cmd](cfg, args)
+
+
+if __name__ == "__main__":
+    main()
