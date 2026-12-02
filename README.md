@@ -34,6 +34,8 @@ Heavy dependencies are optional extras, imported only when a stage needs them:
 | `ml` | XGBoost, LightGBM, PyTorch (Transformer regressor) |
 | `gnn` | PyTorch Geometric (GraphSAGE, GAT, GCN) |
 | `rag` | SentenceTransformers (bge / e5), FAISS, ChromaDB |
+| `tabpfn` | TabPFN small-data foundation model (weights need a Hugging Face login, see below) |
+| `descriptors` | RDKit, for drug logP |
 | `app` | Streamlit dashboard |
 | `all` | everything |
 
@@ -50,7 +52,39 @@ nanoformkg embed-chem                      # ChemBERTa 768-d -> drug_embeddings.
 nanoformkg train --ablation --group-col paper_id   # 5-fold CV, MAE/RMSE/R², feature ablations
 nanoformkg gnn --drug Curcumin             # GraphSAGE / GAT / GCN link prediction + polymer ranking by EE
 nanoformkg ask "Which polymers give the highest EE for curcumin?"
+nanoformkg design --drug Curcumin --objective ee_pct --constraint size_nm:100:200 --constraint pdi::0.2
 ```
+
+### Checking extraction quality
+
+```bash
+nanoformkg annotate --n 30        # data/gold/gold_template.csv: 30 random papers' extracted rows
+# correct it by hand against the papers (fix values, fill blanks, delete wrong rows, add missed ones),
+# save as data/gold/gold.csv, then:
+nanoformkg eval-extraction        # precision / recall / F1 per field -> data/gold/extraction_scores.csv
+```
+
+Each LLM row also carries `evidence` (the verbatim sentence the values came from) and is checked
+automatically: `verified` is true only when every number and the quote are found in the paper's
+text; otherwise `verification_notes` says what was missing. Review unverified rows first.
+
+**Re-extraction cost.** The extraction prompt changed (new fields + evidence), so cached LLM results
+from the earlier prompt are not reused: `extract --backends rules,llm` calls the API again for every
+paper. Run it on a subset first if credit is limited.
+
+### Design: what to try next
+
+`design` generates candidate formulations around real ones for the chosen drug (components swapped
+only within the same preparation method, process variables varied within observed ranges), predicts
+every property with uncertainty, and ranks them by expected improvement on the objective times the
+probability that all constraints hold. Output: `models/design_suggestions.csv`, with `novelty`,
+`outside_data` (extrapolation) and `nearest_known` columns. `--fix method=Nanoprecipitation` holds a
+variable fixed. Suggestions are hypotheses to test, then add the results and retrain.
+
+### TabPFN
+
+`pip install -e ".[tabpfn]"`, accept the model licence on its Hugging Face page, then
+`hf auth login` (or set `HF_TOKEN`). Without access, `train` skips TabPFN with a warning.
 
 Settings live in [`configs/default.yaml`](configs/default.yaml); pass `--config my.yaml` to override.
 LLM stages use `claude-opus-5-5` and read `ANTHROPIC_API_KEY`; without it they fall back to
@@ -72,7 +106,8 @@ NanoFormKG/
 │   ├── gnn/         Stage 9  GraphSAGE/GAT/GCN link prediction + EE head
 │   ├── rag/         Stage 10 Graph-RAG (KG + vector retrieval + LLM)
 │   ├── foundation/  Stage 11 Masked Formulation Modeling (skeleton, future work)
-│   ├── evaluation/  metrics (regression, extraction P/R/F1, ranking)
+│   ├── design/      Bayesian-optimisation formulation suggestions
+│   ├── evaluation/  metrics (regression, extraction P/R/F1 vs gold set, ranking)
 │   ├── synthetic.py SYNTHETIC demo data generator
 │   └── cli.py       `nanoformkg` command
 ├── app/             Stage 12 Streamlit dashboard
@@ -122,6 +157,12 @@ blocks PCA-reduced by default). RandomForest, XGBoost, LightGBM, MLP and a tabul
 encoder, evaluated with `KFold(n_splits=5)` (or `GroupKFold` by paper with `--group-col paper_id`,
 which is the honest setting for literature data). Features are re-fitted inside each fold.
 `--ablation` compares fusion against experimental-only, chem+exp and kge+exp.
+Experimental features include polymer MW, LA:GA ratio, end group, organic solvent, drug:polymer and
+organic:aqueous ratios and drug logP (RDKit, or PubChem XLogP when `chemistry.use_pubchem` is on).
+Size is modelled on a log scale. A multi-task MLP (all four properties at once) and TabPFN are also
+benchmarked. Every model reports a 90% split-conformal interval (`pi90_coverage` should be near 0.90;
+`pi90_halfwidth` is its typical ±), and the saved predictor returns `lo_`/`hi_` bounds and an
+ensemble `std_` for each property.
 
 **9. GNNs.** GraphSAGE, GAT and GCN encoders with learnable node embeddings. The link head predicts
 held-out formulation-component edges (AUC/AP against same-type negatives). The EE head predicts the
@@ -136,8 +177,12 @@ paper citations. Without an LLM it returns the evidence.
 [Nanoprecipitation] [DrugConc=5-10mg] ...`), BERT-style masking and a minimal Masked Formulation
 Modeling loop. It is a starting point to scale once enough real formulations are extracted.
 
-**12. Dashboard.** Upload Paper, Extracted Data (filterable tables, CV results), Knowledge Graph
-(PyVis), Query Assistant (Graph-RAG chat) and Formulation Predictor.
+**12. Dashboard.** A dark "lab terminal" theme (run Streamlit from the repo root so
+`.streamlit/config.toml` applies). Tabs: Ingest (upload a PDF), Dataset (filters and charts),
+Extraction QA (verified share, flagged rows, evidence inspector, validation report, gold-set scores),
+Graph (PyVis ego graph), Query (Graph-RAG chat), Predict (all inputs, 90% intervals, nearest known
+formulations), Design (Bayesian-optimisation suggestions) and Models (CV benchmark, calibration,
+ablation).
 
 ## About the synthetic data
 

@@ -28,6 +28,8 @@ kge = ["pykeen>=1.10", "node2vec>=0.4", "torch>=2.2"]
 chem = ["transformers>=4.40", "torch>=2.2", "pubchempy>=1.0.4", "rdkit>=2023.9"]
 ml = ["xgboost>=2.0", "lightgbm>=4.0", "torch>=2.2"]
 gnn = ["torch>=2.2", "torch-geometric>=2.5"]
+tabpfn = ["tabpfn>=2.0"]
+descriptors = ["rdkit>=2023.9"]
 rag = ["sentence-transformers>=2.7", "faiss-cpu>=1.8", "chromadb>=0.5", "anthropic>=0.70"]
 app = ["streamlit>=1.50", "pyvis>=0.3"]
 dev = ["pytest>=8.0", "ruff>=0.4"]
@@ -50,6 +52,7 @@ packages = [
     "nanoformkg.gnn",
     "nanoformkg.rag",
     "nanoformkg.foundation",
+    "nanoformkg.design",
     "nanoformkg.evaluation",
 ]
 

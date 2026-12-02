@@ -107,7 +107,7 @@ def extract_tables(pdf: PDFDocument, backends: list[str] | None = None) -> list[
 
 
 _ABSTRACT_RE = re.compile(r"\babstract\b[:.\s]*(.+?)(?=\n\s*(?:\d\.?\s*)?(?:keywords|introduction|1\.\s|background)\b)",
-                          re.I | re.S)
+                          re.IGNORECASE | re.DOTALL)
 
 
 def parse_sections(text: str, metadata_title: str | None = None) -> dict[str, str]:

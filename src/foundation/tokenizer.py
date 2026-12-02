@@ -53,7 +53,7 @@ class FormulationTokenizer:
                 toks.append(_bin(prefix, edges, unit, float(v)))
         return toks + ["[SEP]"]
 
-    def fit(self, df: pd.DataFrame) -> "FormulationTokenizer":
+    def fit(self, df: pd.DataFrame) -> FormulationTokenizer:
         for rec in df.to_dict("records"):
             for t in self.tokenize(rec):
                 self.vocab.setdefault(t, len(self.vocab))

@@ -14,11 +14,13 @@ from __future__ import annotations
 
 import json
 import math
+from collections.abc import Iterable
 from pathlib import Path
-from typing import Iterable
 
 import networkx as nx
 import pandas as pd
+
+from ..schema import CONDITION_CATEGORICAL_COLUMNS, NUMERIC_INPUT_COLUMNS
 
 NODE_TYPES = ["Drug", "Polymer", "Surfactant", "Method", "Formulation", "Property", "Paper"]
 RELATION_TYPES = ["CONTAINS_DRUG", "USES_POLYMER", "USES_SURFACTANT", "PREPARED_BY", "ACHIEVES_SIZE",
@@ -83,10 +85,9 @@ class KnowledgeGraphBuilder:
 
     def add_formulation(self, rec: dict) -> str:
         fid = self._node("Formulation", str(rec["formulation_id"]),
-                         **{k: rec.get(k) for k in ("drug_conc_mg", "polymer_conc_mg", "surfactant_conc_pct",
-                                                    "sonication_time_min", "ph", "temperature_c",
-                                                    "mixing_rate_rpm", "size_nm", "pdi", "zeta_mv", "ee_pct",
-                                                    "source") if not _missing(rec.get(k))})
+                         **{k: rec.get(k) for k in (*NUMERIC_INPUT_COLUMNS, *CONDITION_CATEGORICAL_COLUMNS,
+                                                    "size_nm", "pdi", "zeta_mv", "ee_pct", "source",
+                                                    "verified") if not _missing(rec.get(k))})
         for col, (ntype, rel) in COMPONENT_RELATIONS.items():
             if not _missing(rec.get(col)):
                 comp = self._node(ntype, str(rec[col]))
@@ -106,7 +107,7 @@ class KnowledgeGraphBuilder:
             self._edge(fid, paper, "REPORTED_IN")
         return fid
 
-    def add_formulations(self, records: Iterable[dict] | pd.DataFrame) -> "KnowledgeGraphBuilder":
+    def add_formulations(self, records: Iterable[dict] | pd.DataFrame) -> KnowledgeGraphBuilder:
         if isinstance(records, pd.DataFrame):
             records = records.to_dict("records")
         for rec in records:

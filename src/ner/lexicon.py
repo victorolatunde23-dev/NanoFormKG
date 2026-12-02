@@ -7,7 +7,7 @@ Extend these freely; they also drive table header and entity normalisation.
 from __future__ import annotations
 
 import re
-from functools import lru_cache
+from functools import cache
 
 DRUGS: dict[str, list[str]] = {
     "Curcumin": ["curcumin", "diferuloylmethane"],
@@ -86,6 +86,26 @@ PROCESS_VARS: dict[str, list[str]] = {
     "Mixing Rate": ["mixing rate", "stirring rate", "stirring speed", "flow rate ratio", "rpm"],
 }
 
+SOLVENTS: dict[str, list[str]] = {
+    "Acetone": ["acetone"],
+    "Dichloromethane": ["dichloromethane", "dcm", "methylene chloride"],
+    "Ethyl Acetate": ["ethyl acetate", "etoac"],
+    "Chloroform": ["chloroform"],
+    "Acetonitrile": ["acetonitrile", "acn"],
+    "DMSO": ["dmso", "dimethyl sulfoxide", "dimethyl sulphoxide"],
+    "Ethanol": ["ethanol", "etoh"],
+    "Methanol": ["methanol", "meoh"],
+    "THF": ["thf", "tetrahydrofuran"],
+    "DMF": ["dmf", "dimethylformamide", "n,n-dimethylformamide"],
+}
+
+END_GROUPS: dict[str, list[str]] = {
+    "Acid": ["acid-terminated", "acid terminated", "carboxylic acid end", "carboxyl-terminated", "cooh-terminated",
+             "acid end group", "acid end-capped", "uncapped"],
+    "Ester": ["ester-terminated", "ester terminated", "ester end group", "ester end-capped", "end-capped",
+              "lauryl ester", "methyl ester end"],
+}
+
 LEXICONS: dict[str, dict[str, list[str]]] = {
     "DRUG": DRUGS,
     "POLYMER": POLYMERS,
@@ -93,13 +113,16 @@ LEXICONS: dict[str, dict[str, list[str]]] = {
     "METHOD": METHODS,
     "PROPERTY": PROPERTIES,
     "PROCESS_VAR": PROCESS_VARS,
+    "SOLVENT": SOLVENTS,
+    "END_GROUP": END_GROUPS,
 }
 
 # Short ambiguous abbreviations that must appear in their exact case to count.
-CASE_SENSITIVE = {"cs", "dl", "ee", "dox", "ptx", "dtx", "mtx", "pla", "peg", "pva", "sds", "f68", "f127", "bsa", "hsa"}
+CASE_SENSITIVE = {"cs", "dl", "ee", "dox", "ptx", "dtx", "mtx", "pla", "peg", "pva", "sds", "f68", "f127", "bsa", "hsa",
+                  "dcm", "acn", "thf", "dmf", "dmso", "etoh", "meoh", "etoac"}
 
 
-@lru_cache(maxsize=None)
+@cache
 def _compiled() -> list[tuple[re.Pattern, str, str]]:
     patterns = []
     for label, lex in LEXICONS.items():

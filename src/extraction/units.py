@@ -56,3 +56,42 @@ def parse_percent(cell) -> float | None:
 
 def parse_number(cell) -> float | None:
     return parse_value(cell)[0]
+
+
+_RATIO_RE = re.compile(rf"({_NUM})\s*[:/]\s*({_NUM})")
+
+
+def parse_ratio(cell) -> float | None:
+    """"1:10" -> 0.1 (first / second). A bare number is returned as-is."""
+    if cell is None or (isinstance(cell, float) and math.isnan(cell)):
+        return None
+    m = _RATIO_RE.search(str(cell))
+    if m:
+        a, b = _to_float(m.group(1)), _to_float(m.group(2))
+        return a / b if b else None
+    return parse_number(cell)
+
+
+def parse_la_pct(cell) -> float | None:
+    """Lactide % of PLGA: "50:50" -> 50, "75:25" -> 75, "75" -> 75."""
+    if cell is None or (isinstance(cell, float) and math.isnan(cell)):
+        return None
+    m = _RATIO_RE.search(str(cell))
+    if m:
+        a, b = _to_float(m.group(1)), _to_float(m.group(2))
+        return 100 * a / (a + b) if a + b else None
+    v = parse_number(cell)
+    return v * 100 if v is not None and 0 < v <= 1 else v
+
+
+def parse_mw_kda(cell, header: str = "") -> float | None:
+    """Molecular weight in kDa. Values given in Da (header says Da/g/mol, or value > 1000) are converted."""
+    v, _, unit = parse_value(cell)
+    if v is None:
+        return None
+    u = (unit or "").lower()
+    h = header.lower()
+    in_da = (u in ("da", "g/mol") or (("da" in h or "g/mol" in h) and "kda" not in h)) and "kda" not in u
+    if in_da or v > 1000:
+        v = v / 1000.0
+    return v

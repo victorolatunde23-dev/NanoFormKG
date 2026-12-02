@@ -1,7 +1,6 @@
 import math
 
 import pandas as pd
-
 from nanoformkg.extraction.table_normalizer import map_headers, normalize_table, normalize_tables
 from nanoformkg.extraction.units import parse_percent, parse_size_nm, parse_value
 from nanoformkg.extraction.validation import validate_dataframe, validate_record
@@ -82,7 +81,7 @@ def test_empty_cells_and_nan(tmp_path):
 
 def test_header_exclusions_and_units():
     m = map_headers(["Pore size (nm)", "λmax (nm)", "Mw (kDa)", "Hydrodynamic diameter (nm)"])
-    assert list(m.values()) == ["size_nm"] and "Hydrodynamic diameter (nm)" in m
+    assert m == {"Mw (kDa)": "polymer_mw_kda", "Hydrodynamic diameter (nm)": "size_nm"}
     raw = pd.DataFrame({"Code": ["A"], "Diameter (µm)": ["0.25"], "EE (%)": ["80"]})
     out = normalize_table(raw, "p")
     assert out.loc[0, "size_nm"] == 250
@@ -95,3 +94,36 @@ def test_size_plausibility():
     assert math.isnan(clean.loc[0, "size_nm"]) and clean.loc[1, "size_nm"] == 150
     assert report.loc[0, "formulation_id"] == "a"
     assert validate_record({"size_nm": 38810}, plausibility=False) == []
+
+
+def test_new_condition_columns():
+    from nanoformkg.extraction.units import parse_la_pct, parse_mw_kda, parse_ratio
+    assert parse_ratio("1:10") == 0.1 and parse_la_pct("75:25") == 75 and parse_la_pct("0.5") == 50
+    assert parse_mw_kda("24000") == 24 and parse_mw_kda("7", "Mw (kDa)") == 7 and parse_mw_kda("7000", "Mw (Da)") == 7
+    raw = pd.DataFrame({"Code": ["F1"], "Drug:polymer ratio": ["1:10"], "PLGA (LA:GA)": ["50:50"],
+                        "Mw (Da)": ["24000"], "Organic solvent": ["DCM"], "End group": ["acid-terminated"],
+                        "Size (nm)": ["150"]})
+    out = normalize_table(raw, "p", context="Curcumin PLGA nanoparticles in ethanol")
+    r = out.iloc[0]
+    assert (r.drug_polymer_ratio, r.la_pct, r.polymer_mw_kda) == (0.1, 50, 24)
+    assert (r.organic_solvent, r.polymer_end_group) == ("Dichloromethane", "Acid")
+
+
+def test_solvent_not_taken_from_abstract():
+    raw = pd.DataFrame({"Code": ["F1"], "Size (nm)": ["150"]})
+    out = normalize_table(raw, "p", context=["", "PLGA nanoparticles", "washed with ethanol"])
+    assert pd.isna(out.loc[0, "organic_solvent"]) and out.loc[0, "polymer"] == "PLGA"
+
+
+def test_enrich_ratio_and_logp():
+    from nanoformkg.chemistry.descriptors import enrich_formulations
+
+    class FakeLogP:
+        def logp(self, name):
+            return {"Curcumin": 3.2}.get(name)
+
+    df = pd.DataFrame({"drug": ["Curcumin", "Unknown"], "drug_conc_mg": [5, 1], "polymer_conc_mg": [50, 0],
+                       "drug_polymer_ratio": [None, None], "drug_logp": [None, 9.9]})
+    out = enrich_formulations(df, FakeLogP())
+    assert out.loc[0, "drug_polymer_ratio"] == 0.1 and math.isnan(out.loc[1, "drug_polymer_ratio"])
+    assert out.loc[0, "drug_logp"] == 3.2 and out.loc[1, "drug_logp"] == 9.9  # existing value kept

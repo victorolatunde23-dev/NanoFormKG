@@ -1,6 +1,6 @@
 """Stage 6: chemical embeddings (name -> SMILES -> ChemBERTa vector)."""
 
-from .smiles import SmilesResolver
 from .embeddings import ChemicalEmbedder
+from .smiles import SmilesResolver
 
-__all__ = ["SmilesResolver", "ChemicalEmbedder"]
+__all__ = ["ChemicalEmbedder", "SmilesResolver"]

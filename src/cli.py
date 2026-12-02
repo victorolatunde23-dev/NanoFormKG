@@ -4,12 +4,15 @@ Commands follow the pipeline order:
   collect      search Europe PMC, download open-access full texts (XML) (Stage 1)
   ingest       PDFs / XML -> text JSON + raw table CSVs                 (Stage 1)
   extract      NER/LLM + table normalisation -> formulations.csv        (Stages 2-3)
+  annotate     write a gold-set template of N papers to correct by hand
+  eval-extraction  score formulations.csv against the corrected gold set
   build-graph  formulations.csv -> KG (node-link JSON, Cypher, Neo4j)   (Stage 4)
   embed-kge    KG embeddings (spectral | node2vec | PyKEEN comparison)  (Stage 5)
   embed-chem   ChemBERTa embeddings for drugs and excipients            (Stage 6)
   train        fusion features + 5-fold CV benchmark + final models     (Stages 7-8)
   gnn          GraphSAGE / GAT / GCN link prediction                    (Stage 9)
   ask          Graph-RAG question answering                             (Stage 10)
+  design       suggest next formulations to try (Bayesian optimisation)
   demo         run everything on SYNTHETIC data                         (all)
 """
 
@@ -87,7 +90,12 @@ def cmd_extract(cfg, args):
     cache_path = cfg.path("entities") / "llm_cache.json"
     llm_cache = None
     if "llm" in backends:
-        llm_cache = {} if args.refresh_llm or not cache_path.exists() else read_json(cache_path)
+        from .ner.llm_extractor import PROMPT_VERSION
+        stored = {} if args.refresh_llm or not cache_path.exists() else read_json(cache_path)
+        if stored and stored.get("version") != PROMPT_VERSION:
+            log.warning("LLM cache was made with an older extraction prompt; those papers will be extracted again.")
+            stored = {}
+        llm_cache = stored.get("papers", {})
     text_forms, ent_rows = [], []
     docs = sorted(cfg.path("extracted_text").glob("*.json"))
     for i, p in enumerate(docs, 1):
@@ -104,13 +112,13 @@ def cmd_extract(cfg, args):
                          "and finished papers are skipped.")
             raise
         if llm_cache is not None:
-            write_json(llm_cache, cache_path)  # saved after every paper, so an interrupted run resumes
+            write_json({"version": PROMPT_VERSION, "papers": llm_cache}, cache_path)  # resumable
         write_json(res, cfg.path("entities") / f"{paper.paper_id}_entities.json")
         text_forms += res["formulations"]
         ent_rows += [{**e, "paper_id": paper.paper_id} for e in res["entities"]]
     tables = normalize_table_dir(cfg.path("extracted_tables"), cfg.path("extracted_text"))
     merged = merge_extractions(tables, pd.DataFrame(text_forms))
-    allf, report = validate_dataframe(merged)
+    allf, report = validate_dataframe(_enrich(cfg, merged))
     out = _formulations_path(cfg)
     out.parent.mkdir(parents=True, exist_ok=True)
     allf.to_csv(out, index=False)
@@ -120,11 +128,58 @@ def cmd_extract(cfg, args):
     log.info("Wrote %d formulations to %s (%d validation issues; by source: %s)", len(allf), out, len(report), by_source)
 
 
+def _enrich(cfg, df: pd.DataFrame) -> pd.DataFrame:
+    """Derived variables (drug:polymer ratio, drug logP); keeps values that are already present."""
+    from .chemistry.descriptors import LogPResolver, enrich_formulations
+    from .chemistry.smiles import SmilesResolver
+    emb = cfg.path("embeddings")
+    use_pc = bool(cfg.get("chemistry.use_pubchem"))
+    resolver = LogPResolver(SmilesResolver(emb / "smiles_cache.json", use_pubchem=use_pc), use_pc,
+                            emb / "logp_cache.json")
+    return enrich_formulations(df, resolver)
+
+
+def cmd_annotate(cfg, args):
+    from .evaluation.extraction_eval import annotation_template
+    pred = _load_formulations(cfg, args.input)
+    out = Path(args.out) if args.out else cfg.path("entities").parent / "gold" / "gold_template.csv"
+    out.parent.mkdir(parents=True, exist_ok=True)
+    ingested = [p.stem for p in cfg.path("extracted_text").glob("*.json")]
+    tmpl = annotation_template(pred, args.n, args.seed, ingested or None)
+    tmpl.to_csv(out, index=False)
+    print(f"Wrote {len(tmpl)} rows from {tmpl['paper_id'].nunique()} papers to {out}.\n"
+          "Correct the rows against each paper (fix values, fill blanks, delete non-formulations, add missed "
+          f"rows; papers where nothing was extracted have one blank row), then save it as {out.with_name('gold.csv')} and run "
+          "`nanoformkg eval-extraction`.")
+
+
+def cmd_eval_extraction(cfg, args):
+    from .evaluation.extraction_eval import evaluate_extraction
+    gold_path = Path(args.gold) if args.gold else cfg.path("entities").parent / "gold" / "gold.csv"
+    if not gold_path.exists():
+        sys.exit(f"{gold_path} not found. Run `nanoformkg annotate` and correct the template first.")
+    gold = pd.read_csv(gold_path)
+    pred = pd.read_csv(args.pred) if args.pred else pd.read_csv(_formulations_path(cfg))
+    per_field, summary = evaluate_extraction(gold, pred, rel_tol=args.rel_tol)
+    out = gold_path.with_name("extraction_scores.csv")
+    per_field.to_csv(out, index=False)
+    print(per_field.round(3).to_string(index=False))
+    print("\n" + ", ".join(f"{k}={v:.3f}" if isinstance(v, float) else f"{k}={v}" for k, v in summary.items()))
+    if "verified" in pred.columns:
+        v = pred[pred["source"] == "llm"]["verified"]
+        if len(v):
+            print(f"LLM rows whose numbers were all found in the paper text: {v.astype(str).eq('True').mean():.0%}")
+
+
 def _load_formulations(cfg, path=None) -> pd.DataFrame:
     p = Path(path) if path else _formulations_path(cfg)
     if not p.exists():
         sys.exit(f"{p} not found. Run `nanoformkg extract` or `nanoformkg demo` first.")
-    return pd.read_csv(p)
+    from .schema import FORMULATION_COLUMNS
+    df = pd.read_csv(p)
+    extra = [c for c in df.columns if c not in FORMULATION_COLUMNS]
+    df = df.reindex(columns=FORMULATION_COLUMNS + extra)  # older CSVs gain the new (empty) columns
+    return _enrich(cfg, df)
 
 
 def cmd_build_graph(cfg, args):
@@ -213,9 +268,13 @@ def cmd_train(cfg, args):
     out.mkdir(parents=True, exist_ok=True)
     res.to_csv(out / "cv_results.csv", index=False)
     pd.set_option("display.width", 200)
-    print(res[["features", "target", "model", "mae_mean", "rmse_mean", "r2_mean"]].round(3).to_string(index=False))
-    best = res[res.features == "fusion"].groupby("model")["r2_mean"].mean().idxmax()
-    pred = FormulationPredictor(_featurizer_factory(cfg)(), best, targets).fit(df)
+    cols = ["features", "target", "model", "n", "mae_mean", "rmse_mean", "r2_mean", "pi90_coverage", "pi90_halfwidth"]
+    print(res[[c for c in cols if c in res]].round(3).to_string(index=False))
+    print("\npi90_coverage should be close to 0.90; pi90_halfwidth is the typical ± of the 90% interval.")
+    from .prediction.models import MULTITASK_MODELS
+    single = res[(res.features == "fusion") & ~res.model.isin(MULTITASK_MODELS)]
+    best = single.groupby("model")["r2_mean"].mean().idxmax()
+    pred = FormulationPredictor(_featurizer_factory(cfg)(), best, targets, group_col=args.group_col).fit(df)
     pred.save(out / "predictor.pkl")
     log.info("Saved final %s predictor to %s", best, out / "predictor.pkl")
 
@@ -264,6 +323,45 @@ def cmd_ask(cfg, args):
         print("\nMatching formulations:\n", ans.table.head(10).to_string(index=False))
 
 
+def _parse_constraint(text: str) -> tuple[str, tuple[float | None, float | None]]:
+    """``size_nm:100:200`` -> 100 <= size <= 200; ``pdi::0.2`` -> pdi <= 0.2; ``zeta_mv:20:`` -> >= 20."""
+    parts = text.split(":")
+    if len(parts) != 3:
+        sys.exit(f"Bad --constraint '{text}'. Use target:min:max, e.g. size_nm:100:200 or pdi::0.2")
+    lo, hi = (float(v) if v.strip() else None for v in parts[1:])
+    return parts[0], (lo, hi)
+
+
+def cmd_design(cfg, args):
+    from .design import DesignSpec, suggest_formulations
+    from .prediction.predictor import FormulationPredictor
+    pkl = cfg.path("models") / "predictor.pkl"
+    if not pkl.exists():
+        sys.exit(f"{pkl} not found. Run `nanoformkg train` first.")
+    pred = FormulationPredictor.load(pkl)
+    df = _load_formulations(cfg, args.input)
+    fixed = {}
+    for kv in args.fix or []:
+        k, v = kv.split("=", 1)
+        try:
+            fixed[k] = float(v)
+        except ValueError:
+            fixed[k] = v
+    spec = DesignSpec(drug=args.drug, objective=args.objective, maximize=not args.minimize,
+                      constraints=dict(_parse_constraint(c) for c in (args.constraint or [])), fixed=fixed)
+    res = suggest_formulations(pred, df, spec, n_suggest=args.n, n_candidates=args.candidates, seed=args.seed)
+    out = cfg.path("models") / "design_suggestions.csv"
+    res.to_csv(out, index=False)
+    pd.set_option("display.width", 220)
+    cols = ["polymer", "surfactant", "method", "organic_solvent", "polymer_mw_kda", "drug_polymer_ratio",
+            f"pred_{spec.objective}", f"lo_{spec.objective}", f"hi_{spec.objective}",
+            *[f"pred_{c}" for c in spec.constraints], "p_constraints", "acquisition", "outside_data"]
+    print(res[[c for c in cols if c in res]].round(3).to_string(index=False))
+    print(f"\nBest {spec.objective} observed for {spec.drug} under these constraints: {res['best_observed'].iloc[0]:.3g}"
+          if len(res) else "No candidates.")
+    print(f"Full table: {out}. Suggestions flagged outside_data are extrapolations: test them, but trust them less.")
+
+
 def cmd_demo(cfg, args):
     """End-to-end run on SYNTHETIC data written under data/ (clearly labelled as synthetic)."""
     from .synthetic import make_synthetic_formulations, make_synthetic_papers
@@ -283,6 +381,8 @@ def cmd_demo(cfg, args):
         cmd_gnn(cfg, ns(archs=None, drug="Curcumin"))
     cmd_ask(cfg, ns(question="Which polymers give the highest encapsulation efficiency for curcumin?",
                     no_llm=args.offline))
+    cmd_design(cfg, ns(drug="Curcumin", objective="ee_pct", minimize=False, constraint=["size_nm:100:200", "pdi::0.25"],
+                       fix=None, n=8, candidates=1500, seed=0, input=None))
 
 
 def main(argv=None):
@@ -293,18 +393,22 @@ def main(argv=None):
     s = sub.add_parser("collect"); s.add_argument("--query"); s.add_argument("--max-results", type=int)
     s = sub.add_parser("ingest"); s.add_argument("--input", help="folder of PDFs and/or JATS XML files")
     s = sub.add_parser("extract"); s.add_argument("--backends", help="comma list: rules,scispacy,transformer,llm"); s.add_argument("--refresh-llm", action="store_true", help="ignore cached LLM results and call the API again")
+    s = sub.add_parser("annotate", help="write a gold-set template to correct by hand"); s.add_argument("--input"); s.add_argument("--n", type=int, default=30); s.add_argument("--seed", type=int, default=0); s.add_argument("--out")
+    s = sub.add_parser("eval-extraction", help="score extraction against a hand-corrected gold set"); s.add_argument("--gold"); s.add_argument("--pred"); s.add_argument("--rel-tol", type=float, default=0.05)
     s = sub.add_parser("build-graph"); s.add_argument("--input"); s.add_argument("--neo4j", action="store_true")
     s = sub.add_parser("embed-kge"); s.add_argument("--method", choices=["spectral", "node2vec", "pykeen"], default="spectral"); s.add_argument("--dim", type=int, default=64)
     s = sub.add_parser("embed-chem"); s.add_argument("--input"); s.add_argument("--backend", choices=["auto", "chemberta", "morgan", "hashed"], default="auto")
     s = sub.add_parser("train"); s.add_argument("--input"); s.add_argument("--models"); s.add_argument("--ablation", action="store_true"); s.add_argument("--group-col", default=None, help="e.g. paper_id for GroupKFold")
     s = sub.add_parser("gnn"); s.add_argument("--archs"); s.add_argument("--drug")
     s = sub.add_parser("ask"); s.add_argument("question"); s.add_argument("--no-llm", action="store_true")
+    s = sub.add_parser("design", help="suggest next formulations to try"); s.add_argument("--drug", required=True); s.add_argument("--objective", default="ee_pct"); s.add_argument("--minimize", action="store_true"); s.add_argument("--constraint", action="append", help="target:min:max, repeatable, e.g. size_nm:100:200 or pdi::0.2"); s.add_argument("--fix", action="append", help="column=value to hold fixed, e.g. method=Nanoprecipitation"); s.add_argument("--n", type=int, default=10); s.add_argument("--candidates", type=int, default=2000); s.add_argument("--seed", type=int, default=0); s.add_argument("--input")
     s = sub.add_parser("demo"); s.add_argument("--n", type=int, default=400); s.add_argument("--offline", action="store_true", help="no model downloads / API calls")
     args = ap.parse_args(argv)
     cfg = load_config(args.config)
-    {"collect": cmd_collect, "ingest": cmd_ingest, "extract": cmd_extract, "build-graph": cmd_build_graph,
+    {"collect": cmd_collect, "ingest": cmd_ingest, "extract": cmd_extract, "annotate": cmd_annotate,
+     "eval-extraction": cmd_eval_extraction, "build-graph": cmd_build_graph,
      "embed-kge": cmd_embed_kge, "embed-chem": cmd_embed_chem, "train": cmd_train, "gnn": cmd_gnn,
-     "ask": cmd_ask, "demo": cmd_demo}[args.cmd](cfg, args)
+     "ask": cmd_ask, "design": cmd_design, "demo": cmd_demo}[args.cmd](cfg, args)
 
 
 if __name__ == "__main__":

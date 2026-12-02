@@ -54,7 +54,7 @@ class EmbeddingStore:
         return path
 
     @classmethod
-    def load(cls, path: str | Path) -> "EmbeddingStore":
+    def load(cls, path: str | Path) -> EmbeddingStore:
         with open(path, "rb") as fh:
             d = pickle.load(fh)
         return cls(vectors=d["vectors"], method=d.get("method", "unknown"), dim=d.get("dim", 0),

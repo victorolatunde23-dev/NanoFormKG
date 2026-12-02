@@ -1,5 +1,11 @@
-from nanoformkg.graph.builder import (KnowledgeGraphBuilder, load_graph, property_bin, save_graph, triples,
-                                      without_relations)
+from nanoformkg.graph.builder import (
+    KnowledgeGraphBuilder,
+    load_graph,
+    property_bin,
+    save_graph,
+    triples,
+    without_relations,
+)
 from nanoformkg.graph.neo4j_export import to_cypher
 from nanoformkg.graph.queries import component_summary, formulation_table, formulations_for
 

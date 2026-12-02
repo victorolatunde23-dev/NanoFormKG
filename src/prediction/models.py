@@ -1,7 +1,9 @@
 """Regression models for Size, PDI, Zeta potential and EE.
 
-Baselines: RandomForest, XGBoost, LightGBM. Deep learning: MLP (scikit-learn) and a Transformer
-encoder over feature tokens (PyTorch, optional). All expose the scikit-learn fit/predict API.
+Baselines: RandomForest, XGBoost, LightGBM. Tabular foundation model: TabPFN (optional; strong on
+small datasets, needs the gated model weights, see README). Deep learning: MLP (scikit-learn), a
+Transformer encoder over feature tokens and a multi-task MLP that learns all four targets at once
+(PyTorch, optional). All expose the scikit-learn fit/predict API.
 """
 
 from __future__ import annotations
@@ -78,6 +80,50 @@ class TransformerRegressor(BaseEstimator, RegressorMixin):
         return out * self.y_std_ + self.y_mean_
 
 
+class MultiTaskMLP(BaseEstimator):
+    """One network, four outputs. Targets are standardised and missing targets are masked out of the
+    loss, so a formulation that reports only size and EE still trains those two heads."""
+
+    def __init__(self, hidden: tuple[int, ...] = (128, 64), epochs: int = 400, lr: float = 1e-3,
+                 weight_decay: float = 1e-3, dropout: float = 0.1, random_state: int = 0):
+        self.hidden, self.epochs, self.lr = hidden, epochs, lr
+        self.weight_decay, self.dropout, self.random_state = weight_decay, dropout, random_state
+
+    def fit(self, X, Y):
+        torch = optional_import("torch", "ml")
+        nn = torch.nn
+        torch.manual_seed(self.random_state)
+        Y = np.asarray(Y, dtype=np.float32)
+        self.scaler_ = StandardScaler().fit(X)
+        self.y_mean_ = np.nanmean(Y, axis=0)
+        self.y_std_ = np.where(np.nanstd(Y, axis=0) > 0, np.nanstd(Y, axis=0), 1.0)
+        Yn = (Y - self.y_mean_) / self.y_std_
+        mask = torch.tensor(~np.isnan(Yn), dtype=torch.float32)
+        yt = torch.tensor(np.nan_to_num(Yn), dtype=torch.float32)
+        Xt = torch.tensor(self.scaler_.transform(X), dtype=torch.float32)
+        layers, d = [], Xt.shape[1]
+        for h in self.hidden:
+            layers += [nn.Linear(d, h), nn.ReLU(), nn.Dropout(self.dropout)]
+            d = h
+        layers.append(nn.Linear(d, Y.shape[1]))
+        self.net_ = nn.Sequential(*layers)
+        opt = torch.optim.AdamW(self.net_.parameters(), lr=self.lr, weight_decay=self.weight_decay)
+        self.net_.train()
+        for _ in range(self.epochs):
+            opt.zero_grad()
+            loss = (((self.net_(Xt) - yt) ** 2) * mask).sum() / mask.sum().clamp(min=1)
+            loss.backward()
+            opt.step()
+        return self
+
+    def predict(self, X):
+        torch = optional_import("torch", "ml")
+        self.net_.eval()
+        with torch.no_grad():
+            out = self.net_(torch.tensor(self.scaler_.transform(X), dtype=torch.float32)).numpy()
+        return out * self.y_std_ + self.y_mean_
+
+
 def make_model(name: str, random_state: int = 42):
     if name == "random_forest":
         return RandomForestRegressor(n_estimators=300, min_samples_leaf=2, n_jobs=-1, random_state=random_state)
@@ -97,6 +143,11 @@ def make_model(name: str, random_state: int = 42):
         return TransformedTargetRegressor(regressor=mlp, transformer=StandardScaler())
     if name == "transformer":
         return TransformerRegressor(random_state=random_state)
+    if name == "multitask_mlp":
+        return MultiTaskMLP(random_state=random_state)
+    if name == "tabpfn":
+        tabpfn = optional_import("tabpfn", "ml")
+        return tabpfn.TabPFNRegressor(random_state=random_state, ignore_pretraining_limits=True)
     raise ValueError(f"Unknown model '{name}'")
 
 
@@ -107,5 +158,10 @@ def available_models() -> list[str]:
     if has_module("lightgbm"):
         out.append("lightgbm")
     if has_module("torch"):
-        out.append("transformer")
+        out += ["transformer", "multitask_mlp"]
+    if has_module("tabpfn"):
+        out.append("tabpfn")
     return out
+
+
+MULTITASK_MODELS = {"multitask_mlp"}

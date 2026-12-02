@@ -17,8 +17,8 @@ import networkx as nx
 import numpy as np
 
 from ..evaluation.metrics import ranking_metrics, regression_metrics
-from ..utils import optional_import
 from ..graph.builder import without_relations
+from ..utils import optional_import
 from .data import GraphTensors, to_pyg
 
 torch = optional_import("torch", "gnn")
@@ -103,7 +103,7 @@ class GNNLinkPredictor:
     learn_node_embeddings: bool = True
     metrics: dict = field(default_factory=dict)
 
-    def fit(self, g: nx.MultiDiGraph, features=None, chem_embeddings=None) -> "GNNLinkPredictor":
+    def fit(self, g: nx.MultiDiGraph, features=None, chem_embeddings=None) -> GNNLinkPredictor:
         torch.manual_seed(self.seed)
         rng = np.random.default_rng(self.seed)
         if self.exclude_relations:

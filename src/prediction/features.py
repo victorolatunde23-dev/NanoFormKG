@@ -5,7 +5,7 @@
 * chemberta: chemical embeddings of drug, polymer and surfactant (optionally PCA-reduced)
 * kge: KG embeddings of drug, polymer, surfactant and method nodes
 * experimental_features: numeric formulation variables (NaN -> median, plus missingness flags)
-  and one-hot method
+  and one-hot method, organic solvent and polymer end group
 """
 
 from __future__ import annotations
@@ -17,7 +17,9 @@ import pandas as pd
 from sklearn.decomposition import PCA
 
 from ..kge.store import EmbeddingStore
-from ..schema import NUMERIC_INPUT_COLUMNS
+from ..schema import CONDITION_CATEGORICAL_COLUMNS, NUMERIC_INPUT_COLUMNS
+
+ONEHOT_COLUMNS = ["method", *CONDITION_CATEGORICAL_COLUMNS]
 
 CHEM_FIELDS = ["drug", "polymer", "surfactant"]
 KGE_FIELDS = {"drug": "Drug", "polymer": "Polymer", "surfactant": "Surfactant", "method": "Method"}
@@ -34,9 +36,10 @@ class FusionFeaturizer:
     kge_pca_dim: int | None = None
     feature_names_: list[str] = field(default_factory=list)
 
-    def fit(self, df: pd.DataFrame) -> "FusionFeaturizer":
+    def fit(self, df: pd.DataFrame) -> FusionFeaturizer:
         self.medians_ = df.reindex(columns=NUMERIC_INPUT_COLUMNS).astype(float).median().fillna(0.0)
-        self.methods_ = sorted(df["method"].dropna().unique()) if "method" in df else []
+        self.categories_ = {c: sorted(df[c].dropna().astype(str).unique()) if c in df else []
+                            for c in ONEHOT_COLUMNS}
         self._chem_dim = len(next(iter(self.chem_embeddings.values()))) if self.chem_embeddings else 0
         self.chem_pca_ = None
         if self.use_chem and self._chem_dim and self.chem_pca_dim:
@@ -81,10 +84,11 @@ class FusionFeaturizer:
             flags = num.isna().astype(float).to_numpy()
             blocks += [num.fillna(self.medians_).to_numpy(), flags]
             names += NUMERIC_INPUT_COLUMNS + [f"{c}_missing" for c in NUMERIC_INPUT_COLUMNS]
-            meth = df["method"] if "method" in df else pd.Series([None] * n)
-            onehot = np.array([[1.0 if m == k else 0.0 for k in self.methods_] for m in meth]).reshape(n, -1)
-            blocks.append(onehot)
-            names += [f"method_{k}" for k in self.methods_]
+            for col, cats in self.categories_.items():
+                vals = df[col] if col in df else pd.Series([None] * n)
+                onehot = np.array([[1.0 if v == k else 0.0 for k in cats] for v in vals]).reshape(n, -1)
+                blocks.append(onehot)
+                names += [f"{col}_{k}" for k in cats]
         self.feature_names_ = names
         return np.hstack(blocks).astype(np.float32) if blocks else np.zeros((n, 0), dtype=np.float32)
 

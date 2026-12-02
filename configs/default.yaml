@@ -52,7 +52,8 @@ chemistry:
 
 prediction:
   targets: [size_nm, pdi, zeta_mv, ee_pct]
-  models: [random_forest, xgboost, lightgbm, mlp]
+  # tabpfn needs `pip install tabpfn` and access to its gated weights (see README); skipped otherwise
+  models: [random_forest, xgboost, lightgbm, mlp, multitask_mlp, tabpfn]
   n_splits: 5
   random_state: 42
 

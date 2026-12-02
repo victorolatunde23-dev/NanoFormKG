@@ -5,8 +5,8 @@ import pytest
 warnings.filterwarnings("ignore", category=FutureWarning)
 warnings.filterwarnings("ignore", category=DeprecationWarning)
 
-from nanoformkg.graph.builder import KnowledgeGraphBuilder  # noqa: E402
-from nanoformkg.synthetic import make_synthetic_formulations  # noqa: E402
+from nanoformkg.graph.builder import KnowledgeGraphBuilder
+from nanoformkg.synthetic import make_synthetic_formulations
 
 
 @pytest.fixture(scope="session")

@@ -1,5 +1,4 @@
 import pytest
-
 from nanoformkg.ingestion.pdf_loader import extract_text, ingest_pdf, load_pdf, parse_sections
 from nanoformkg.utils import has_module
 

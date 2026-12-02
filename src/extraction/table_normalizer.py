@@ -14,39 +14,55 @@ import pandas as pd
 
 from ..ner.lexicon import LEXICONS, normalize
 from ..schema import FORMULATION_COLUMNS
-from .units import parse_number, parse_percent, parse_size_nm
+from .units import (
+    parse_la_pct,
+    parse_mw_kda,
+    parse_number,
+    parse_percent,
+    parse_ratio,
+    parse_size_nm,
+)
 from .validation import validate_dataframe
 
 # canonical column -> header regexes (first match wins, checked in order)
 HEADER_PATTERNS: list[tuple[str, re.Pattern]] = [
-    ("formulation_id", re.compile(r"^(formulation|batch|code|sample|f\.?\s?no|run|#)\b", re.I)),
-    ("drug_conc_mg", re.compile(r"(drug).*(conc|amount|mg|content)|(conc|amount).*(drug)", re.I)),
-    ("polymer_conc_mg", re.compile(r"(polymer|plga|pcl|chitosan).*(conc|amount|mg)|(conc|amount).*(polymer)", re.I)),
-    ("surfactant_conc_pct", re.compile(r"(pva|tween|poloxamer|surfactant|stabili[sz]er).*(conc|%|amount)", re.I)),
-    ("ee_pct", re.compile(r"(encapsulation|entrapment)|^\s*ee\b|ee\s*\(%\)|\bee%", re.I)),
-    ("drug_loading_pct", re.compile(r"(drug loading|loading capacity|^\s*dl\b|dl\s*\(%\))", re.I)),
-    ("pdi", re.compile(r"(pdi|polydispersity)", re.I)),
-    ("zeta_mv", re.compile(r"(zeta|ζ|surface charge)", re.I)),
-    ("size_nm", re.compile(r"(size|diameter|z-?ave|d\s*\(nm\)|\bnm\b)", re.I)),
-    ("sonication_time_min", re.compile(r"sonicat", re.I)),
-    ("ph", re.compile(r"^\s*ph\b", re.I)),
-    ("temperature_c", re.compile(r"(temp|°c)", re.I)),
-    ("mixing_rate_rpm", re.compile(r"(rpm|stirring|mixing)", re.I)),
-    ("drug", re.compile(r"^\s*(drug|api|active|payload|cargo)\b", re.I)),
-    ("polymer", re.compile(r"^\s*(polymer|matrix|carrier)\b", re.I)),
-    ("surfactant", re.compile(r"^\s*(surfactant|stabili[sz]er|emulsifier)\b", re.I)),
-    ("method", re.compile(r"(method|technique|preparation)", re.I)),
+    ("formulation_id", re.compile(r"^(formulation|batch|code|sample|f\.?\s?no|run|#)\b", re.IGNORECASE)),
+    ("drug_polymer_ratio", re.compile(r"(drug\s*[:/]\s*(polymer|plga|pcl|lipid|carrier)|\bd\s*[:/]\s*p\b)", re.IGNORECASE)),
+    ("organic_aqueous_ratio", re.compile(r"(organic\s*[:/]\s*aqueous|\bo\s*[:/]\s*w\b|\bo/a\b|phase ratio)", re.IGNORECASE)),
+    ("la_pct", re.compile(r"(\bla\s*[:/]\s*ga\b|lactide\s*[:/]\s*glycolide|lactide.*ratio|\bl\s*[:/]\s*g\b)", re.IGNORECASE)),
+    ("polymer_mw_kda", re.compile(r"(polymer.*(\bmw\b|molecular weight)|^\s*mw\b|molecular weight|\bm\s*w\b)", re.IGNORECASE)),
+    ("organic_solvent", re.compile(r"^\s*(organic\s+)?solvent", re.IGNORECASE)),
+    ("polymer_end_group", re.compile(r"end[- ]?(group|cap)", re.IGNORECASE)),
+    ("drug_conc_mg", re.compile(r"(drug).*(conc|amount|mg|content)|(conc|amount).*(drug)", re.IGNORECASE)),
+    ("polymer_conc_mg", re.compile(r"(polymer|plga|pcl|chitosan).*(conc|amount|mg)|(conc|amount).*(polymer)", re.IGNORECASE)),
+    ("surfactant_conc_pct", re.compile(r"(pva|tween|poloxamer|surfactant|stabili[sz]er).*(conc|%|amount)", re.IGNORECASE)),
+    ("ee_pct", re.compile(r"(encapsulation|entrapment)|^\s*ee\b|ee\s*\(%\)|\bee%", re.IGNORECASE)),
+    ("drug_loading_pct", re.compile(r"(drug loading|loading capacity|^\s*dl\b|dl\s*\(%\))", re.IGNORECASE)),
+    ("pdi", re.compile(r"(pdi|polydispersity)", re.IGNORECASE)),
+    ("zeta_mv", re.compile(r"(zeta|ζ|surface charge)", re.IGNORECASE)),
+    ("size_nm", re.compile(r"(size|diameter|z-?ave|d\s*\(nm\)|\bnm\b)", re.IGNORECASE)),
+    ("sonication_time_min", re.compile(r"sonicat", re.IGNORECASE)),
+    ("ph", re.compile(r"^\s*ph\b", re.IGNORECASE)),
+    ("temperature_c", re.compile(r"(temp|°c)", re.IGNORECASE)),
+    ("mixing_rate_rpm", re.compile(r"(rpm|stirring|mixing)", re.IGNORECASE)),
+    ("drug", re.compile(r"^\s*(drug|api|active|payload|cargo)\b", re.IGNORECASE)),
+    ("polymer", re.compile(r"^\s*(polymer|matrix|carrier)\b", re.IGNORECASE)),
+    ("surfactant", re.compile(r"^\s*(surfactant|stabili[sz]er|emulsifier)\b", re.IGNORECASE)),
+    ("method", re.compile(r"(method|technique|preparation)", re.IGNORECASE)),
 ]
 
 # Headers that match a canonical pattern but mean something else (checked before accepting a match).
 HEADER_EXCLUDE: dict[str, re.Pattern] = {
     "size_nm": re.compile(r"(pore|sample|crystal|grain|mesh|wavelength|λ|lambda|absorb|emission|excitation|"
-                          r"molecular|\bmw\b|\bmn\b|thickness|film|cell|step|batch size|population|fragment|bp\b)", re.I),
-    "zeta_mv": re.compile(r"(conductivity|mobility)", re.I),
-    "pdi": re.compile(r"(gpc|sec\b|mw/mn|đ\b)", re.I),  # polymer dispersity from GPC, not DLS PDI
+                          r"molecular|\bmw\b|\bmn\b|thickness|film|cell|step|batch size|population|fragment|bp\b)", re.IGNORECASE),
+    "zeta_mv": re.compile(r"(conductivity|mobility)", re.IGNORECASE),
+    "pdi": re.compile(r"(gpc|sec\b|mw/mn|đ\b)", re.IGNORECASE),  # polymer dispersity from GPC, not DLS PDI
 }
 
 PARSERS = {
+    "drug_polymer_ratio": parse_ratio,
+    "organic_aqueous_ratio": parse_ratio,
+    "la_pct": parse_la_pct,
     "size_nm": parse_size_nm,
     "pdi": parse_number,
     "zeta_mv": parse_number,
@@ -61,7 +77,11 @@ PARSERS = {
     "mixing_rate_rpm": parse_number,
 }
 
-LABEL_FOR = {"drug": "DRUG", "polymer": "POLYMER", "surfactant": "SURFACTANT", "method": "METHOD"}
+LABEL_FOR = {"drug": "DRUG", "polymer": "POLYMER", "surfactant": "SURFACTANT", "method": "METHOD",
+             "organic_solvent": "SOLVENT", "polymer_end_group": "END_GROUP"}
+# Fields filled from the paper's title/abstract when the table lacks them. Solvent and end group are
+# only taken from the row or caption: abstracts mention washing/storage solvents too often.
+PAPER_CONTEXT_FIELDS = {"drug", "polymer", "surfactant", "method"}
 
 
 def map_headers(columns: list[str]) -> dict[str, str]:
@@ -108,7 +128,9 @@ def normalize_table(df: pd.DataFrame, paper_id: str | None = None, context: str 
     out = pd.DataFrame(index=df.index)
     for raw, canonical in mapping.items():
         series = df[raw]
-        if canonical == "size_nm" and re.search(r"[µμu]m\b", str(raw)) and not re.search(r"\bnm\b", str(raw)):
+        if canonical == "polymer_mw_kda":
+            out[canonical] = series.map(lambda v, h=str(raw): parse_mw_kda(_cell_str(v), h) if _cell_str(v) else None)
+        elif canonical == "size_nm" and re.search(r"[µμu]m\b", str(raw)) and not re.search(r"\bnm\b", str(raw)):
             # unit given in the header only, e.g. "Diameter (µm)" with bare numbers in the cells
             out[canonical] = series.map(lambda v: parse_size_nm(f"{_cell_str(v)} µm") if _cell_str(v) else None)
         elif canonical in PARSERS:
@@ -122,7 +144,8 @@ def normalize_table(df: pd.DataFrame, paper_id: str | None = None, context: str 
             # try row text first (e.g. "PLGA-Cur NP"), then table context
             row_text = df.apply(lambda r: " ".join(_cell_str(v) for v in r), axis=1)
             row_vals = row_text.map(lambda t, lab=label: _find_in_text(t, lab))
-            ctx_val = next((v for v in (_find_in_text(c, label) for c in contexts if c) if v), None)
+            usable = contexts if field in PAPER_CONTEXT_FIELDS else contexts[:1]
+            ctx_val = next((v for v in (_find_in_text(c, label) for c in usable if c) if v), None)
             out[field] = row_vals.where(row_vals.notna(), ctx_val)
     pid = paper_id or "unknown"
     if "formulation_id" in out.columns:

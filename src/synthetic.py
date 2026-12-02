@@ -28,6 +28,7 @@ HYDROPHILIC_METHODS = {"Double Emulsion", "Ionic Gelation", "Desolvation"}
 
 def make_synthetic_formulations(n: int = 400, n_papers: int = 40, seed: int = 42) -> pd.DataFrame:
     rng = np.random.default_rng(seed)
+    rng2 = np.random.default_rng(seed + 1)  # process conditions; separate stream keeps older columns stable
     rows = []
     for i in range(n):
         drug = rng.choice(list(DRUG_HYDRO))
@@ -54,7 +55,22 @@ def make_synthetic_formulations(n: int = 400, n_papers: int = 40, seed: int = 42
         if method in HYDROPHILIC_METHODS and DRUG_HYDRO[drug] < 0.5:
             match += 0.25
         ee = float(np.clip(25 + 60 * match + 0.08 * poly_mg / max(drug_mg, 1) * 5 - 0.6 * drug_mg + rng.normal(0, 5), 3, 99))
-        rows.append({"formulation_id": f"SYN{i:04d}", "paper_id": f"SYNPAPER{int(rng.integers(n_papers)):03d}",
+        cond = {}
+        if poly in ("PLGA", "PLA", "PCL", "PLGA-PEG"):
+            cond["polymer_mw_kda"] = float(rng2.choice([10, 20, 30, 50, 80]))
+            cond["polymer_end_group"] = str(rng2.choice(["Acid", "Ester"]))
+            if poly in ("PLGA", "PLGA-PEG"):
+                cond["la_pct"] = float(rng2.choice([50, 65, 75, 85]))
+            if method in ("Nanoprecipitation", "Microfluidics"):
+                cond["organic_solvent"] = str(rng2.choice(["Acetone", "Acetonitrile", "THF"]))
+                cond["organic_aqueous_ratio"] = float(rng2.choice([0.1, 0.2, 0.33, 0.5]))
+            else:
+                cond["organic_solvent"] = str(rng2.choice(["Dichloromethane", "Ethyl Acetate", "Chloroform"]))
+                cond["organic_aqueous_ratio"] = float(rng2.choice([0.1, 0.2, 0.25]))
+            size += 0.9 * cond["polymer_mw_kda"] + 60 * cond["organic_aqueous_ratio"]
+            ee = float(np.clip(ee + 0.12 * (cond.get("la_pct", 50) - 50)
+                               + (4 if cond["polymer_end_group"] == "Ester" else 0) * DRUG_HYDRO[drug], 3, 99))
+        rows.append({**cond, "drug_polymer_ratio": drug_mg / poly_mg, "formulation_id": f"SYN{i:04d}", "paper_id": f"SYNPAPER{int(rng.integers(n_papers)):03d}",
                      "drug": drug, "polymer": poly, "surfactant": None if surf == "None" else surf,
                      "method": method, "drug_conc_mg": drug_mg, "polymer_conc_mg": poly_mg,
                      "surfactant_conc_pct": surf_pct, "sonication_time_min": son, "ph": 7.0,

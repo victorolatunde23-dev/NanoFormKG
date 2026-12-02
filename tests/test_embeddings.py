@@ -1,6 +1,5 @@
 import numpy as np
 import pytest
-
 from nanoformkg.chemistry.embeddings import ChemicalEmbedder, load_embeddings, save_embeddings
 from nanoformkg.chemistry.smiles import SmilesResolver
 from nanoformkg.graph.builder import without_relations
