@@ -71,6 +71,11 @@ def map_headers(columns: list[str]) -> dict[str, str]:
     return mapping
 
 
+def _cell_str(v) -> str:
+    """Cell as text; empty cells (NaN / None) become "" (pandas 3 keeps NaN through astype(str))."""
+    return "" if v is None or (not isinstance(v, str) and pd.isna(v)) else str(v)
+
+
 def _find_in_text(text: str, label: str) -> str | None:
     low = text.lower()
     for canonical, syns in LEXICONS[label].items():
@@ -97,11 +102,12 @@ def normalize_table(df: pd.DataFrame, paper_id: str | None = None, context: str 
         elif canonical in LABEL_FOR:
             out[canonical] = series.map(lambda v, lab=LABEL_FOR[canonical]: normalize(v, lab))
         else:
-            out[canonical] = series.astype(str)
+            out[canonical] = series.map(_cell_str)
     for field, label in LABEL_FOR.items():
         if field not in out.columns or out[field].isna().all():
             # try row text first (e.g. "PLGA-Cur NP"), then table context
-            row_vals = df.astype(str).agg(" ".join, axis=1).map(lambda t, lab=label: _find_in_text(t, lab))
+            row_text = df.apply(lambda r: " ".join(_cell_str(v) for v in r), axis=1)
+            row_vals = row_text.map(lambda t, lab=label: _find_in_text(t, lab))
             ctx_val = next((v for v in (_find_in_text(c, label) for c in contexts if c) if v), None)
             out[field] = row_vals.where(row_vals.notna(), ctx_val)
     pid = paper_id or "unknown"
@@ -136,7 +142,7 @@ def normalize_table_dir(table_dir: str | Path, text_dir: str | Path | None = Non
     groups: dict[str, list[pd.DataFrame]] = {}
     for p in sorted(table_dir.glob("*_t*.csv")):
         pid = p.stem.rsplit("_t", 1)[0]
-        groups.setdefault(pid, []).append((p, pd.read_csv(p, dtype=str)))
+        groups.setdefault(pid, []).append((p, pd.read_csv(p, dtype=str, keep_default_na=False)))
     frames = []
     for pid, tables in groups.items():
         title = abstract = ""

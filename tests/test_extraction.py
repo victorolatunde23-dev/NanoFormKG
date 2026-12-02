@@ -64,3 +64,17 @@ def test_normalize_tables_validates():
     raw = pd.DataFrame({"Drug": ["Curcumin"], "Polymer": ["PLGA"], "Size (nm)": ["120"], "PDI": ["1.7"]})
     df, report = normalize_tables([raw], "p")
     assert len(report) == 1 and math.isnan(df.loc[0, "pdi"])
+
+
+def test_empty_cells_and_nan(tmp_path):
+    # empty cells arrive as NaN (pandas 3 keeps NaN through astype(str)); must not crash
+    raw = pd.DataFrame({"Formulation": ["F1", None], "Polymer": ["PLGA", float("nan")],
+                        "Size (nm)": ["150", "180"], "PDI": [None, "0.2"]})
+    out = normalize_table(raw, "p", context="curcumin nanoparticles")
+    assert list(out.size_nm) == [150.0, 180.0]
+    assert out.loc[0, "polymer"] == "PLGA" and set(out.drug) == {"Curcumin"}
+
+    from nanoformkg.extraction.table_normalizer import normalize_table_dir
+    (tmp_path / "P1_t0.csv").write_text("Code,Size (nm),PDI\nF1,150,\n,180,0.2\n", encoding="utf-8")
+    df = normalize_table_dir(tmp_path)
+    assert list(df.size_nm) == [150.0, 180.0]
