@@ -1,0 +1,11 @@
+# Dark "lab terminal" theme for the NanoFormKG dashboard (run streamlit from the repo root).
+[theme]
+base = "dark"
+primaryColor = "#39ff88"
+backgroundColor = "#070b10"
+secondaryBackgroundColor = "#0d141c"
+textColor = "#c9d1d9"
+font = "monospace"
+
+[browser]
+gatherUsageStats = false
