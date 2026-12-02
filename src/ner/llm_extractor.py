@@ -79,7 +79,7 @@ def anthropic_complete_fn(model: str = "claude-opus-5-5", effort: str = "low",
             model=model,
             max_tokens=max_tokens,
             betas=["server-side-fallback-2026-07-01"],
-            fallbacks="default",
+            extra_body={"fallbacks": "default"},  # works on SDK versions without a typed `fallbacks` arg
             output_config=output_config,
             messages=[{"role": "user", "content": prompt}],
         )

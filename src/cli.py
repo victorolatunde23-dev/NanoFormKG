@@ -53,33 +53,63 @@ def cmd_ingest(cfg, args):
             log.error("Failed on %s: %s", p.name, exc)
 
 
+def _tables_text(table_dir: Path, paper_id: str) -> str:
+    """A paper's extracted tables as captioned CSV text (LLM input)."""
+    parts = []
+    for p in sorted(table_dir.glob(f"{paper_id}_t*.csv")):
+        cap = p.with_suffix(".caption.txt")
+        caption = cap.read_text(encoding="utf-8") if cap.exists() else p.stem
+        parts.append(f"{caption}\n{p.read_text(encoding='utf-8')}")
+    return "\n\n".join(parts)
+
+
+def merge_extractions(tables: pd.DataFrame, texts: pd.DataFrame) -> pd.DataFrame:
+    """One set of rows per paper, by preference: LLM rows (read text + tables, so they know which drug
+    a table row is) > rule-based table rows > the rule-based text summary row."""
+    from .schema import FORMULATION_COLUMNS
+    tables = tables.reindex(columns=FORMULATION_COLUMNS)
+    texts = texts.reindex(columns=FORMULATION_COLUMNS)
+    llm = texts[texts["source"] == "llm"]
+    llm_papers = set(llm["paper_id"])
+    tab = tables[~tables["paper_id"].isin(llm_papers)]
+    summary = texts[(texts["source"] != "llm") & ~texts["paper_id"].isin(llm_papers | set(tab["paper_id"]))]
+    return pd.concat([llm, tab, summary], ignore_index=True)
+
+
 def cmd_extract(cfg, args):
     from .extraction.table_normalizer import normalize_table_dir
+    from .extraction.validation import validate_dataframe
     from .ner.pipeline import NERPipeline
-    from .schema import FORMULATION_COLUMNS, Paper
+    from .schema import Paper
 
     backends = args.backends.split(",") if args.backends else cfg.get("ner.backends")
     ner = NERPipeline(backends, cfg)
+    cache_path = cfg.path("entities") / "llm_cache.json"
+    llm_cache = None
+    if "llm" in backends:
+        llm_cache = {} if args.refresh_llm or not cache_path.exists() else read_json(cache_path)
     text_forms, ent_rows = [], []
-    for p in sorted(cfg.path("extracted_text").glob("*.json")):
+    docs = sorted(cfg.path("extracted_text").glob("*.json"))
+    for i, p in enumerate(docs, 1):
         paper = Paper(**{k: v for k, v in read_json(p).items() if k in Paper.__dataclass_fields__})
-        res = ner.process_paper(paper)
+        if llm_cache is not None and paper.paper_id not in llm_cache:
+            log.info("LLM extraction %d/%d: %s", i, len(docs), paper.paper_id)
+        res = ner.process_paper(paper, _tables_text(cfg.path("extracted_tables"), paper.paper_id), llm_cache)
+        if llm_cache is not None:
+            write_json(llm_cache, cache_path)  # saved after every paper, so an interrupted run resumes
         write_json(res, cfg.path("entities") / f"{paper.paper_id}_entities.json")
         text_forms += res["formulations"]
         ent_rows += [{**e, "paper_id": paper.paper_id} for e in res["entities"]]
     tables = normalize_table_dir(cfg.path("extracted_tables"), cfg.path("extracted_text"))
-    texts = pd.DataFrame(text_forms).reindex(columns=FORMULATION_COLUMNS)
-    # table rows are more precise; keep text/LLM rows only for papers without table rows
-    if len(tables):
-        texts = texts[~texts["paper_id"].isin(set(tables["paper_id"]))]
-    from .extraction.validation import validate_dataframe
-    allf, report = validate_dataframe(pd.concat([tables, texts], ignore_index=True))
+    merged = merge_extractions(tables, pd.DataFrame(text_forms))
+    allf, report = validate_dataframe(merged)
     out = _formulations_path(cfg)
     out.parent.mkdir(parents=True, exist_ok=True)
     allf.to_csv(out, index=False)
     pd.DataFrame(ent_rows).to_csv(cfg.path("entities") / "entities.csv", index=False)
     report.to_csv(cfg.path("entities") / "validation_report.csv", index=False)
-    log.info("Wrote %d formulations to %s (%d validation issues)", len(allf), out, len(report))
+    by_source = allf["source"].value_counts().to_dict()
+    log.info("Wrote %d formulations to %s (%d validation issues; by source: %s)", len(allf), out, len(report), by_source)
 
 
 def _load_formulations(cfg, path=None) -> pd.DataFrame:
@@ -254,7 +284,7 @@ def main(argv=None):
     sub = ap.add_subparsers(dest="cmd", required=True)
     s = sub.add_parser("collect"); s.add_argument("--query"); s.add_argument("--max-results", type=int)
     s = sub.add_parser("ingest"); s.add_argument("--input", help="folder of PDFs and/or JATS XML files")
-    s = sub.add_parser("extract"); s.add_argument("--backends", help="comma list: rules,scispacy,transformer,llm")
+    s = sub.add_parser("extract"); s.add_argument("--backends", help="comma list: rules,scispacy,transformer,llm"); s.add_argument("--refresh-llm", action="store_true", help="ignore cached LLM results and call the API again")
     s = sub.add_parser("build-graph"); s.add_argument("--input"); s.add_argument("--neo4j", action="store_true")
     s = sub.add_parser("embed-kge"); s.add_argument("--method", choices=["spectral", "node2vec", "pykeen"], default="spectral"); s.add_argument("--dim", type=int, default=64)
     s = sub.add_parser("embed-chem"); s.add_argument("--input"); s.add_argument("--backend", choices=["auto", "chemberta", "morgan", "hashed"], default="auto")

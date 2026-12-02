@@ -90,3 +90,34 @@ def test_parse_json_with_prose():
 def test_silver_tags():
     tags = dict(silver_bio_tags("Curcumin loaded PLGA nanoparticles"))
     assert tags["Curcumin"] == "B-DRUG" and tags["PLGA"] == "B-POLYMER"
+
+
+def test_llm_sees_tables_and_cache_is_used():
+    calls = []
+
+    def fake(prompt):
+        calls.append(prompt)
+        return json.dumps({"formulations": [{"drug": "Curcumin", "polymer": "PLGA", "surfactant": None,
+                                             "method": None, "drug_conc_mg": None, "polymer_conc_mg": None,
+                                             "size_nm": 150, "pdi": None, "zeta_mv": None, "ee_pct": 80}]})
+
+    ner = NERPipeline(["rules", "llm"], llm_complete_fn=fake)
+    cache: dict = {}
+    paper = Paper("p1", title="t", abstract="a", full_text="body " * 10)
+    res = ner.process_paper(paper, tables_text="Table 1\nCode,Size\nF1,150", llm_cache=cache)
+    assert "TABLES:\nTable 1" in calls[0] and calls[0].index("TABLES") < calls[0].index("body")
+    assert res["formulations"][0]["source"] == "llm" and "p1" in cache
+    res2 = ner.process_paper(paper, tables_text="", llm_cache=cache)
+    assert len(calls) == 1 and res2["formulations"][0]["ee_pct"] == 80
+
+
+def test_merge_prefers_llm_then_tables():
+    import pandas as pd
+    from nanoformkg.cli import merge_extractions
+    tables = pd.DataFrame([{"formulation_id": "A_t0_1", "paper_id": "A", "size_nm": 1.0, "source": "table"},
+                           {"formulation_id": "B_t0_1", "paper_id": "B", "size_nm": 2.0, "source": "table"}])
+    texts = pd.DataFrame([{"formulation_id": "A_llm_0", "paper_id": "A", "size_nm": 3.0, "source": "llm"},
+                          {"formulation_id": "B_text_0", "paper_id": "B", "size_nm": 4.0, "source": "text"},
+                          {"formulation_id": "C_text_0", "paper_id": "C", "size_nm": 5.0, "source": "text"}])
+    m = merge_extractions(tables, texts)
+    assert sorted(m.formulation_id) == ["A_llm_0", "B_t0_1", "C_text_0"]

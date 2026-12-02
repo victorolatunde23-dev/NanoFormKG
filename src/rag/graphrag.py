@@ -51,7 +51,7 @@ def anthropic_llm(model: str = "claude-opus-5-5", effort: str = "medium", max_to
     def call(system: str, prompt: str) -> str:
         resp = client.beta.messages.create(
             model=model, max_tokens=max_tokens, system=system,
-            betas=["server-side-fallback-2026-07-01"], fallbacks="default",
+            betas=["server-side-fallback-2026-07-01"], extra_body={"fallbacks": "default"},
             output_config={"effort": effort},
             messages=[{"role": "user", "content": prompt}],
         )

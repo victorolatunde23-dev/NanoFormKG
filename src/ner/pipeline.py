@@ -60,13 +60,26 @@ class NERPipeline:
                            temperature_c=first.get("temperature_c"),
                            mixing_rate_rpm=first.get("mixing_rate_rpm"), source="text")
 
-    def process_paper(self, paper: Paper) -> dict:
+    def process_paper(self, paper: Paper, tables_text: str = "", llm_cache: dict | None = None) -> dict:
+        """Entities + formulations for one paper.
+
+        ``tables_text`` (the paper's tables as CSV with captions) is given to the LLM right after the
+        abstract, so table values survive truncation of long papers. ``llm_cache`` maps paper_id to
+        previously extracted LLM formulations; cached papers are not sent to the API again.
+        """
         text = "\n".join(filter(None, [paper.title, paper.abstract, paper.full_text]))
         ents = self.entities(text)
         forms: list[Formulation] = []
-        if self.llm is not None:
+        if self.llm is not None and llm_cache is not None and paper.paper_id in llm_cache:
+            forms = [Formulation.from_dict(d) for d in llm_cache[paper.paper_id]]
+        elif self.llm is not None:
+            llm_text = "\n\n".join(filter(None, [paper.title, paper.abstract,
+                                                 f"TABLES:\n{tables_text}" if tables_text else "",
+                                                 paper.full_text]))
             try:
-                forms.extend(self.llm.extract(text, paper_id=paper.paper_id))
+                forms.extend(self.llm.extract(llm_text, paper_id=paper.paper_id))
+                if llm_cache is not None:
+                    llm_cache[paper.paper_id] = [f.to_dict() for f in forms]
             except Exception as exc:  # keep the pipeline running on LLM failures
                 log.warning("LLM extraction failed for %s: %s", paper.paper_id, exc)
         if not forms:
