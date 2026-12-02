@@ -1,0 +1,21 @@
+__pycache__/
+*.py[cod]
+*.egg-info/
+build/
+dist/
+.venv/
+.pytest_cache/
+.ruff_cache/
+.ipynb_checkpoints/
+.env
+
+# pipeline artefacts (regenerate with the CLI)
+data/raw_pdfs/*
+data/extracted_text/*
+data/extracted_tables/*
+data/entities/*
+data/graph/*
+data/embeddings/*
+models/*
+!data/*/.gitkeep
+!models/.gitkeep
