@@ -94,7 +94,14 @@ def cmd_extract(cfg, args):
         paper = Paper(**{k: v for k, v in read_json(p).items() if k in Paper.__dataclass_fields__})
         if llm_cache is not None and paper.paper_id not in llm_cache:
             log.info("LLM extraction %d/%d: %s", i, len(docs), paper.paper_id)
-        res = ner.process_paper(paper, _tables_text(cfg.path("extracted_tables"), paper.paper_id), llm_cache)
+        try:
+            res = ner.process_paper(paper, _tables_text(cfg.path("extracted_tables"), paper.paper_id), llm_cache)
+        except Exception as exc:
+            if getattr(exc, "status_code", None) in (401, 403):
+                sys.exit(f"Anthropic API rejected the credentials ({exc}). Check that ANTHROPIC_API_KEY is set "
+                         "in this terminal to an API key starting with sk-ant-api, and that ANTHROPIC_AUTH_TOKEN "
+                         "is not set. Results so far are cached; rerun the same command after fixing it.")
+            raise
         if llm_cache is not None:
             write_json(llm_cache, cache_path)  # saved after every paper, so an interrupted run resumes
         write_json(res, cfg.path("entities") / f"{paper.paper_id}_entities.json")

@@ -121,3 +121,16 @@ def test_merge_prefers_llm_then_tables():
                           {"formulation_id": "C_text_0", "paper_id": "C", "size_nm": 5.0, "source": "text"}])
     m = merge_extractions(tables, texts)
     assert sorted(m.formulation_id) == ["A_llm_0", "B_t0_1", "C_text_0"]
+
+
+def test_llm_auth_error_stops_pipeline():
+    import pytest
+
+    class AuthErr(Exception):
+        status_code = 401
+
+    def fake(prompt):
+        raise AuthErr("Invalid bearer token")
+
+    with pytest.raises(AuthErr):
+        NERPipeline(["rules", "llm"], llm_complete_fn=fake).process_paper(Paper("p", abstract=SAMPLE_TEXT))

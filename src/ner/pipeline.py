@@ -80,7 +80,9 @@ class NERPipeline:
                 forms.extend(self.llm.extract(llm_text, paper_id=paper.paper_id))
                 if llm_cache is not None:
                     llm_cache[paper.paper_id] = [f.to_dict() for f in forms]
-            except Exception as exc:  # keep the pipeline running on LLM failures
+            except Exception as exc:  # keep the pipeline running on per-paper LLM failures...
+                if getattr(exc, "status_code", None) in (401, 403):
+                    raise  # ...but stop at once on bad credentials: every other paper would fail too
                 log.warning("LLM extraction failed for %s: %s", paper.paper_id, exc)
         if not forms:
             f = self.text_formulation(paper, ents)
