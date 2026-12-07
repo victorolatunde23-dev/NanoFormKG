@@ -17,7 +17,8 @@ NUMERIC_INPUT_COLUMNS = ["drug_conc_mg", "polymer_conc_mg", "surfactant_conc_pct
                          "organic_aqueous_ratio",   # v/v organic : aqueous phase
                          "drug_logp"]               # drug lipophilicity (RDKit / PubChem / local table)
 TARGET_COLUMNS = ["size_nm", "pdi", "zeta_mv", "ee_pct"]
-PROVENANCE_COLUMNS = ["evidence", "verified", "verification_notes"]
+PROVENANCE_COLUMNS = ["evidence", "verified", "verification_notes", "grounding_flags", "judge_decision",
+                      "judge_rationale"]
 FORMULATION_COLUMNS = ["formulation_id", "paper_id", *CATEGORICAL_COLUMNS, *CONDITION_CATEGORICAL_COLUMNS,
                        *NUMERIC_INPUT_COLUMNS, *TARGET_COLUMNS, "drug_loading_pct", "source",
                        *PROVENANCE_COLUMNS]
@@ -85,6 +86,9 @@ class Formulation:
     evidence: str | None = None   # quote(s) from the paper supporting the values (LLM extraction)
     verified: bool | None = None  # True when every extracted number was found in the source text
     verification_notes: str | None = None  # which values could not be found in the source
+    grounding_flags: str | None = None     # facts the evidence grounder could not support (field:status)
+    judge_decision: str | None = None      # accept | revise | unjudged (rejected rows are dropped)
+    judge_rationale: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)

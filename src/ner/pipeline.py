@@ -12,7 +12,10 @@ log = get_logger(__name__)
 
 
 def _is_fatal_api_error(exc: Exception) -> bool:
-    """Errors that will hit every remaining paper: bad credentials, or no API credit left."""
+    """Errors every remaining paper would hit: server down, model missing, bad key, no credit."""
+    from ..llm.clients import LLMFatalError
+    if isinstance(exc, LLMFatalError):
+        return True
     code = getattr(exc, "status_code", None)
     return code in (401, 403) or (code == 400 and "credit balance" in str(exc).lower())
 
@@ -32,13 +35,15 @@ class NERPipeline:
                 self._extra.append(TransformerNER(config.get("ner.transformer_model") if config else
                                                   "dmis-lab/biobert-base-cased-v1.2"))
             elif b == "llm":
+                from ..llm.committee import ExtractionCommittee
                 from .llm_extractor import LLMExtractor
-                kwargs = {}
-                if config is not None and llm_complete_fn is None:
-                    kwargs = {k: config.get(f"ner.llm.{k}") for k in ("model", "effort", "max_tokens")
-                              if config.get(f"ner.llm.{k}") is not None}
-                max_chars = config.get("ner.llm.max_chars", 60000) if config else 60000
-                self.llm = LLMExtractor(complete_fn=llm_complete_fn, max_chars=max_chars, **kwargs)
+                if llm_complete_fn is not None or config is None:  # custom backend (tests, scripts)
+                    if llm_complete_fn is None:
+                        raise ValueError("The llm backend needs a config (llm.roles) or llm_complete_fn")
+                    self.llm = ExtractionCommittee(LLMExtractor(complete_fn=llm_complete_fn))
+                else:
+                    from ..llm.roles import build_committee
+                    self.llm = build_committee(config)
 
     def entities(self, text: str) -> list[Entity]:
         ents = self.rule.extract(text)
@@ -76,6 +81,7 @@ class NERPipeline:
         text = "\n".join(filter(None, [paper.title, paper.abstract, paper.full_text]))
         ents = self.entities(text)
         forms: list[Formulation] = []
+        audit: list[dict] = []
         if self.llm is not None and llm_cache is not None and paper.paper_id in llm_cache:
             forms = [Formulation.from_dict(d) for d in llm_cache[paper.paper_id]]
         elif self.llm is not None:
@@ -83,7 +89,8 @@ class NERPipeline:
                                                  f"TABLES:\n{tables_text}" if tables_text else "",
                                                  paper.full_text]))
             try:
-                forms.extend(self.llm.extract(llm_text, paper_id=paper.paper_id))
+                final, audit = self.llm.extract(llm_text, paper_id=paper.paper_id, tables_text=tables_text)
+                forms.extend(final)
                 if llm_cache is not None:
                     llm_cache[paper.paper_id] = [f.to_dict() for f in forms]
             except Exception as exc:  # keep the pipeline running on per-paper LLM failures...
@@ -96,4 +103,5 @@ class NERPipeline:
                 forms.append(f)
         return {"paper_id": paper.paper_id,
                 "entities": [e.to_dict() for e in ents],
-                "formulations": [f.to_dict() for f in forms]}
+                "formulations": [f.to_dict() for f in forms],
+                "llm_audit": audit}

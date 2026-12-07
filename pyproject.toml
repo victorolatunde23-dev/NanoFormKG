@@ -22,7 +22,9 @@ dependencies = [
 [project.optional-dependencies]
 pdf = ["pymupdf>=1.23", "pdfplumber>=0.10", "camelot-py[base]>=0.11", "tabula-py>=2.9"]
 ner = ["spacy>=3.7", "scispacy>=0.5", "transformers>=4.40", "torch>=2.2"]
-llm = ["anthropic>=0.70"]
+llm = []                                   # Ollama / vLLM / OpenAI-compatible servers need only `requests`
+llm-local = ["transformers>=4.50", "torch>=2.2", "accelerate>=0.30"]   # in-process Hugging Face models
+claude = ["anthropic>=0.70"]               # optional: Claude for any role
 graph = ["neo4j>=5.15", "pyvis>=0.3"]
 kge = ["pykeen>=1.10", "node2vec>=0.4", "torch>=2.2"]
 chem = ["transformers>=4.40", "torch>=2.2", "pubchempy>=1.0.4", "rdkit>=2023.9"]
@@ -30,7 +32,7 @@ ml = ["xgboost>=2.0", "lightgbm>=4.0", "torch>=2.2"]
 gnn = ["torch>=2.2", "torch-geometric>=2.5"]
 tabpfn = ["tabpfn>=2.0"]
 descriptors = ["rdkit>=2023.9"]
-rag = ["sentence-transformers>=2.7", "faiss-cpu>=1.8", "chromadb>=0.5", "anthropic>=0.70"]
+rag = ["sentence-transformers>=2.7", "faiss-cpu>=1.8", "chromadb>=0.5"]
 app = ["streamlit>=1.50", "pyvis>=0.3"]
 dev = ["pytest>=8.0", "ruff>=0.4"]
 all = ["nanoformkg[pdf,ner,llm,graph,kge,chem,ml,gnn,rag,app,dev]"]
@@ -53,6 +55,7 @@ packages = [
     "nanoformkg.rag",
     "nanoformkg.foundation",
     "nanoformkg.design",
+    "nanoformkg.llm",
     "nanoformkg.evaluation",
 ]
 

@@ -3,14 +3,17 @@
     User question -> entity linking -> KG retrieval (facts about matched drugs/polymers/...)
                   -> vector retrieval of literature passages -> LLM answer grounded in both.
 
-Without an LLM (no API key / ``llm=None``) it returns a structured, evidence-only answer, so the
+The answer comes from the main open-weight model; a second model (the evidence grounder) then checks
+each claim in the answer against the retrieved evidence and unsupported claims are listed under the
+answer. ``llm`` may be a ``ChatClient`` or a plain ``(system, prompt) -> text`` callable.
+
+Without an LLM (no model server / ``llm=None``) it returns a structured, evidence-only answer, so the
 pipeline is usable offline.
 """
 
 from __future__ import annotations
 
 import re
-from collections.abc import Callable
 from dataclasses import dataclass, field
 
 import networkx as nx
@@ -20,7 +23,7 @@ import pandas as pd
 from ..graph.queries import component_summary, formulation_table, formulations_for
 from ..ner.rule_ner import RuleBasedNER
 from ..schema import Paper
-from ..utils import get_logger, optional_import
+from ..utils import get_logger
 from .embedder import build_embedder
 from .vector_store import build_vector_store
 
@@ -44,22 +47,29 @@ def chunk_text(text: str, size: int = 1200, overlap: int = 200) -> list[str]:
     return out
 
 
-def anthropic_llm(model: str = "claude-opus-5-5", effort: str = "medium", max_tokens: int = 4000) -> Callable[[str, str], str]:
-    anthropic = optional_import("anthropic", "rag")
-    client = anthropic.Anthropic()
+CHECK_SYSTEM = ("You audit answers for unsupported claims. A claim is supported only if the evidence "
+                "states it. Answer with JSON only.")
+CHECK_PROMPT = """List each factual claim in the ANSWER and say whether the EVIDENCE supports it.
+For supported claims give the shortest supporting quote from the evidence.
 
-    def call(system: str, prompt: str) -> str:
-        resp = client.beta.messages.create(
-            model=model, max_tokens=max_tokens, system=system,
-            betas=["server-side-fallback-2026-07-01"], extra_body={"fallbacks": "default"},
-            output_config={"effort": effort},
-            messages=[{"role": "user", "content": prompt}],
-        )
-        if resp.stop_reason == "refusal":
-            return "The model declined to answer this question."
-        return "".join(b.text for b in resp.content if b.type == "text")
+ANSWER:
+{answer}
 
-    return call
+EVIDENCE:
+{evidence}"""
+CHECK_SCHEMA = {
+    "type": "object",
+    "properties": {"claims": {"type": "array", "items": {
+        "type": "object",
+        "properties": {"claim": {"type": "string"}, "supported": {"type": "boolean"},
+                       "quote": {"type": ["string", "null"]}},
+        "required": ["claim", "supported", "quote"], "additionalProperties": False}}},
+    "required": ["claims"], "additionalProperties": False,
+}
+
+
+def _call(llm, system: str, prompt: str) -> str:
+    return llm.chat(system, prompt) if hasattr(llm, "chat") else llm(system, prompt)
 
 
 @dataclass
@@ -70,15 +80,17 @@ class RAGAnswer:
     graph_facts: list[str]
     passages: list[dict]
     table: pd.DataFrame = field(default_factory=pd.DataFrame)
+    claims: list[dict] = field(default_factory=list)  # grounder's per-claim check of the answer
 
 
 class GraphRAG:
     def __init__(self, graph: nx.MultiDiGraph, embedder=None, vector_store=None,
-                 llm: Callable[[str, str], str] | None = None, top_k: int = 5):
+                 llm=None, top_k: int = 5, checker=None):
         self.g = graph
         self.embedder = embedder or build_embedder(None)
         self.store = vector_store or build_vector_store("numpy")
         self.llm = llm
+        self.checker = checker
         self.top_k = top_k
         self.ner = RuleBasedNER()
 
@@ -150,10 +162,31 @@ class GraphRAG:
         ents = self.link_entities(question)
         facts, table = self.graph_retrieve(ents)
         passages = self.vector_retrieve(question)
+        claims: list[dict] = []
         if self.llm is not None:
-            answer = self.llm(SYSTEM_PROMPT, self.build_prompt(question, facts, table, passages))
+            prompt = self.build_prompt(question, facts, table, passages)
+            answer = _call(self.llm, SYSTEM_PROMPT, prompt)
+            if self.checker is not None:
+                claims = self.check_answer(answer, prompt)
+                bad = [c["claim"] for c in claims if not c.get("supported")]
+                if bad:
+                    answer += "\n\n**Not supported by the retrieved evidence:**\n" + "\n".join(f"- {c}" for c in bad)
         else:
             answer = "Evidence summary (no LLM configured):\n" + "\n".join(f"- {f}" for f in facts)
             if passages:
                 answer += "\nTop passages from: " + ", ".join(sorted({str(p['paper_id']) for p in passages}))
-        return RAGAnswer(question, answer, [f"{t}:{n}" for t, n in ents], facts, passages, table)
+        return RAGAnswer(question, answer, [f"{t}:{n}" for t, n in ents], facts, passages, table, claims)
+
+    def check_answer(self, answer: str, evidence: str) -> list[dict]:
+        from ..llm.clients import parse_json_response
+        try:
+            if hasattr(self.checker, "chat"):
+                raw = self.checker.chat(CHECK_SYSTEM, CHECK_PROMPT.format(answer=answer, evidence=evidence),
+                                        CHECK_SCHEMA)
+            else:
+                raw = self.checker(CHECK_SYSTEM, CHECK_PROMPT.format(answer=answer, evidence=evidence))
+            data = parse_json_response(raw)
+            return [c for c in (data.get("claims") or []) if isinstance(c, dict)]
+        except Exception as exc:  # the answer is still useful without the check
+            log.warning("Answer check failed: %s", exc)
+            return []

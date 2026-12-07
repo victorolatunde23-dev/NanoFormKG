@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import copy
+import os
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -41,6 +42,11 @@ class Config:
 
 
 def load_config(path: str | Path | None = None) -> Config:
+    """Defaults from configs/default.yaml, overridden by ``path`` or else by the file named in the
+    ``NFK_CONFIG`` environment variable (used by the dashboard and the Colab notebook)."""
+    path = path or os.environ.get("NFK_CONFIG") or None
+    if path is not None and not Path(path).exists() and (PROJECT_ROOT / path).exists():
+        path = PROJECT_ROOT / path
     raw: dict[str, Any] = {}
     if DEFAULT_CONFIG.exists():
         raw = yaml.safe_load(DEFAULT_CONFIG.read_text()) or {}

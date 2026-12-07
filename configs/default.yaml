@@ -22,12 +22,7 @@ ner:
   backends: [rules]            # any of: rules, scispacy, transformer, llm
   scispacy_model: en_core_sci_sm
   transformer_model: dmis-lab/biobert-base-cased-v1.2   # or microsoft/BiomedNLP-PubMedBERT-base-uncased-abstract
-  llm:
-    provider: anthropic
-    model: claude-opus-5-5
-    effort: low
-    max_tokens: 4000
-    max_chars: 60000           # text passed to the LLM per paper
+  # the "llm" backend uses the open-weight model committee configured under `llm:` below
 
 graph:
   neo4j:
@@ -67,7 +62,36 @@ rag:
   embedder: BAAI/bge-large-en-v1.5   # or intfloat/e5-large-v2
   vector_store: auto                 # auto | faiss | chroma | numpy
   top_k: 5
-  llm:
-    model: claude-opus-5-5
-    effort: medium
-    max_tokens: 4000
+  answer_role: extractor             # which llm role writes answers
+  check_answer: true                 # the grounder lists claims the evidence does not support
+  check_role: grounder
+
+# Open-weight LLM committee. Three models from different families, so their mistakes are less
+# correlated. Defaults run on one ~24 GB GPU with Ollama (models load one at a time):
+#   ollama pull qwen3:30b && ollama pull gemma3:27b && ollama pull gpt-oss:20b
+# Smaller GPUs (12-16 GB): qwen3:8b / gemma3:12b / gpt-oss:20b.
+# vLLM or another OpenAI-compatible server: provider: openai, base_url: http://localhost:8000/v1,
+#   model: the Hugging Face id (Qwen/Qwen3-30B-A3B-Instruct-2507, google/gemma-3-27b-it, openai/gpt-oss-20b).
+# Any role can also use provider: transformers (in-process) or provider: anthropic (Claude).
+llm:
+  ollama_host: http://localhost:11434
+  committee: true          # false: extractor only (faster, no grounding or judging)
+  max_chars: 60000         # paper text per call (~17k tokens); num_ctx must hold it + max_tokens + instructions
+  roles:
+    extractor:             # main LLM: reads the paper, proposes formulations with evidence quotes
+      provider: ollama
+      model: qwen3:30b     # Qwen3-30B-A3B (MoE, 3B active): fast, strong at structured extraction
+      think: false
+      num_ctx: 32768
+      max_tokens: 8192
+    grounder:              # evidence verifier: quotes the span supporting each fact, flags the rest
+      provider: ollama
+      model: gemma3:27b    # Gemma 3 27B: different family from the extractor, long context
+      num_ctx: 32768
+      max_tokens: 8192
+    judge:                 # final decision per formulation: accept / revise / reject
+      provider: ollama
+      model: gpt-oss:20b   # gpt-oss-20b: reasoning model, sees candidates + audit, not the whole paper
+      think: medium
+      num_ctx: 32768
+      max_tokens: 8192
