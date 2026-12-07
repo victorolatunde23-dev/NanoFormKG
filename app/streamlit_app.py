@@ -246,7 +246,8 @@ tab_up, tab_data, tab_qa, tab_graph, tab_chat, tab_pred, tab_design, tab_models 
 with tab_up:
     section("ingest paper", "PDF -> text, tables, entities, formulations")
     up = st.file_uploader("drop a formulation paper (PDF)", type="pdf")
-    use_llm = st.checkbox("also run LLM extraction (needs ANTHROPIC_API_KEY, costs credit)", value=False)
+    use_llm = st.checkbox("also run the open-weight LLM committee (extractor -> grounder -> judge; needs the "
+                          "model server, see `nanoformkg llm-check`)", value=False)
     if up is not None:
         from nanoformkg.extraction.table_normalizer import normalize_tables
         from nanoformkg.ingestion.pdf_loader import ingest_pdf
@@ -322,16 +323,34 @@ with tab_qa:
         llm = df[df.get("source") == "llm"] if "source" in df else df.iloc[0:0]
         ver = llm["verified"].astype(str).str.lower() if "verified" in llm else pd.Series(dtype=str)
         valid = load_csv(str(VALID_PATH))
+        judged = llm["judge_decision"].fillna("—") if "judge_decision" in llm else pd.Series(dtype=str)
         cards([
-            card("llm rows", len(llm), "Claude extraction", CYAN),
+            card("llm rows", len(llm), "accepted by the committee", CYAN),
             card("verified", int((ver == "true").sum()), "numbers + quote found in text", GREEN),
             card("flagged", int((ver == "false").sum()), "check these first", PINK),
+            card("judge: revised", int((judged == "revise").sum()), f"{int((judged == 'accept').sum())} accepted as-is",
+                 VIOLET),
             card("rule issues", len(valid), "implausible values", AMBER),
         ])
+        audit_path = cfg.path("entities") / "llm_audit.jsonl"
+        if audit_path.exists():
+            section("judge log", "every candidate the extractor proposed, with the final decision")
+            aud = pd.read_json(audit_path, lines=True)
+            if len(aud):
+                aud["applied"] = aud["applied"].apply(lambda a: ", ".join(a) if isinstance(a, list) else a)
+                aud["unsupported"] = aud["grounding"].apply(
+                    lambda g: ", ".join(f"{x['field']}:{x['status']}" for x in g if x.get("status") != "supported")
+                    if isinstance(g, list) else "")
+                dec = aud["decision"].value_counts()
+                term([f'<span class="{"e" if k == "reject" else "p"}">{esc(k):<9}</span> '
+                      f'{"█" * max(1, int(30 * v / dec.max()))} {v}' for k, v in dec.items()], VIOLET)
+                st.dataframe(aud[["paper_id", "formulation_id", "decision", "rationale", "applied", "unsupported"]],
+                             width="stretch", height=260)
         section("verification console", "LLM rows whose numbers or quote were not found in the paper")
         flagged = llm[ver == "false"] if len(llm) else llm
         if len(flagged):
-            cols = ["formulation_id", "paper_id", "drug", "polymer", "size_nm", "ee_pct", "verification_notes"]
+            cols = ["formulation_id", "paper_id", "drug", "polymer", "size_nm", "ee_pct", "verification_notes",
+                    "grounding_flags", "judge_decision"]
             st.dataframe(flagged[[c for c in cols if c in flagged]], width="stretch", height=260)
         elif len(llm):
             term('<span class="p">✓ all LLM rows verified against their source text</span>')
@@ -348,7 +367,8 @@ with tab_qa:
             status = '<span class="p">[VERIFIED]</span>' if ok else '<span class="e">[UNVERIFIED]</span>'
             fields = "  ".join(f"{k}={fmt(r.get(k))}" for k in
                                ["drug", "polymer", "method", "size_nm", "pdi", "zeta_mv", "ee_pct"] if k in r)
-            notes = r.get("verification_notes")
+            notes = "; ".join(str(x) for x in (r.get("verification_notes"), r.get("grounding_flags"),
+                                               r.get("judge_rationale")) if pd.notna(x) and x) or None
             term([f'{status} <span class="p">{esc(r.get("paper_id"))}</span>', esc(fields), "",
                   f'"{esc(r.get("evidence"))}"'] + ([f'<span class="w"># {esc(notes)}</span>'] if pd.notna(notes) and notes else []),
                  GREEN if ok else PINK)
@@ -420,6 +440,10 @@ with tab_chat:
             with st.expander("evidence trace"):
                 term([f'<span class="p">entities</span> {esc(ans.entities)}'] +
                      [f"- {esc(f)}" for f in ans.graph_facts], CYAN)
+                if ans.claims:
+                    term([f'<span class="{"p" if c.get("supported") else "e"}">'
+                          f'{"[GROUNDED]" if c.get("supported") else "[UNSUPPORTED]"}</span> {esc(c.get("claim"))}'
+                          for c in ans.claims], GREEN)
                 if len(ans.table):
                     st.dataframe(ans.table, width="stretch")
                 for p in ans.passages:

@@ -13,6 +13,7 @@ Commands follow the pipeline order:
   gnn          GraphSAGE / GAT / GCN link prediction                    (Stage 9)
   ask          Graph-RAG question answering                             (Stage 10)
   design       suggest next formulations to try (Bayesian optimisation)
+  llm-check    test that the three open-weight models (extractor, grounder, judge) respond
   demo         run everything on SYNTHETIC data                         (all)
 """
 
@@ -89,13 +90,17 @@ def cmd_extract(cfg, args):
     ner = NERPipeline(backends, cfg)
     cache_path = cfg.path("entities") / "llm_cache.json"
     llm_cache = None
+    audit_path = cfg.path("entities") / "llm_audit.jsonl"
     if "llm" in backends:
         from .ner.llm_extractor import PROMPT_VERSION
+        models = ner.llm.models
         stored = {} if args.refresh_llm or not cache_path.exists() else read_json(cache_path)
-        if stored and stored.get("version") != PROMPT_VERSION:
-            log.warning("LLM cache was made with an older extraction prompt; those papers will be extracted again.")
+        if stored and (stored.get("version") != PROMPT_VERSION or stored.get("models") != models):
+            log.warning("LLM cache was made with another prompt or other models; those papers will be extracted "
+                        "again with: %s", models)
             stored = {}
         llm_cache = stored.get("papers", {})
+        log.info("LLM committee: %s", models)
     text_forms, ent_rows = [], []
     docs = sorted(cfg.path("extracted_text").glob("*.json"))
     for i, p in enumerate(docs, 1):
@@ -106,13 +111,16 @@ def cmd_extract(cfg, args):
             res = ner.process_paper(paper, _tables_text(cfg.path("extracted_tables"), paper.paper_id), llm_cache)
         except Exception as exc:
             if _is_fatal_api_error(exc):
-                sys.exit(f"Stopping LLM extraction: {exc}\nFor 401/403, check that ANTHROPIC_API_KEY in this "
-                         "terminal is an API key starting with sk-ant-api. For a low credit balance, add credits "
-                         "in the Anthropic Console. Results so far are cached; rerun the same command afterwards "
-                         "and finished papers are skipped.")
+                sys.exit(f"Stopping LLM extraction: {exc}\nCheck the model servers with `nanoformkg llm-check`. "
+                         "Results so far are cached; rerun the same command afterwards and finished papers "
+                         "are skipped.")
             raise
         if llm_cache is not None:
-            write_json({"version": PROMPT_VERSION, "papers": llm_cache}, cache_path)  # resumable
+            write_json({"version": PROMPT_VERSION, "models": models, "papers": llm_cache}, cache_path)  # resumable
+        if res.get("llm_audit"):
+            audit_path.parent.mkdir(parents=True, exist_ok=True)
+            with open(audit_path, "a", encoding="utf-8") as fh:
+                fh.writelines(json.dumps(a, ensure_ascii=False, default=str) + "\n" for a in res["llm_audit"])
         write_json(res, cfg.path("entities") / f"{paper.paper_id}_entities.json")
         text_forms += res["formulations"]
         ent_rows += [{**e, "paper_id": paper.paper_id} for e in res["entities"]]
@@ -297,18 +305,21 @@ def cmd_gnn(cfg, args):
 def build_rag(cfg, use_llm: bool = True):
     from .graph.builder import load_graph
     from .rag.embedder import build_embedder
-    from .rag.graphrag import GraphRAG, anthropic_llm
+    from .rag.graphrag import GraphRAG
     from .rag.vector_store import build_vector_store
     from .schema import Paper
     g = load_graph(cfg.path("graph") / "kg.json")
-    llm = None
-    if use_llm and has_module("anthropic"):
+    llm = checker = None
+    if use_llm:
+        from .llm.roles import build_role
         try:
-            llm = anthropic_llm(cfg.get("rag.llm.model"), cfg.get("rag.llm.effort"), cfg.get("rag.llm.max_tokens"))
+            llm = build_role(cfg, cfg.get("rag.answer_role") or "extractor")
+            if cfg.get("rag.check_answer", True):
+                checker = build_role(cfg, cfg.get("rag.check_role") or "grounder")
         except Exception as exc:
             log.warning("LLM unavailable (%s); answering with evidence only.", exc)
     rag = GraphRAG(g, build_embedder(cfg.get("rag.embedder")), build_vector_store(cfg.get("rag.vector_store")),
-                   llm, cfg.get("rag.top_k"))
+                   llm, cfg.get("rag.top_k"), checker=checker)
     papers = [Paper(**{k: v for k, v in read_json(p).items() if k in Paper.__dataclass_fields__})
               for p in sorted(cfg.path("extracted_text").glob("*.json"))]
     rag.index_papers(papers)
@@ -362,6 +373,36 @@ def cmd_design(cfg, args):
     print(f"Full table: {out}. Suggestions flagged outside_data are extrapolations: test them, but trust them less.")
 
 
+def cmd_llm_check(cfg, args):
+    import time
+
+    from .llm.clients import LLMError, chat_json
+    from .llm.roles import ROLE_DESCRIPTIONS, ROLES, build_role
+    schema = {"type": "object", "properties": {"size_nm": {"type": ["number", "null"]}},
+              "required": ["size_nm"], "additionalProperties": False}
+    ok = True
+    for role in ROLES:
+        try:
+            client = build_role(cfg, role)
+        except ValueError as exc:
+            print(f"[FAIL] {role:<9} {exc}")
+            ok = False
+            continue
+        t0 = time.time()
+        try:
+            res = chat_json(client, "Answer with JSON only.",
+                            'Text: "The nanoparticles had a mean size of 152.3 nm." Extract size_nm.', schema)
+            good = isinstance(res, dict) and abs(float(res.get("size_nm") or 0) - 152.3) < 0.01
+            print(f"[{' OK ' if good else 'WARN'}] {role:<9} {client.name:<32} {time.time() - t0:5.1f}s  "
+                  f"{json.dumps(res)}  ({ROLE_DESCRIPTIONS[role]})")
+        except LLMError as exc:
+            ok = False
+            print(f"[FAIL] {role:<9} {client.name:<32} {exc}")
+    if not ok:
+        sys.exit("Some models are not reachable. With Ollama: start it (ollama serve) and pull the models "
+                 "named in configs/default.yaml under llm.roles.")
+
+
 def cmd_demo(cfg, args):
     """End-to-end run on SYNTHETIC data written under data/ (clearly labelled as synthetic)."""
     from .synthetic import make_synthetic_formulations, make_synthetic_papers
@@ -402,13 +443,14 @@ def main(argv=None):
     s = sub.add_parser("gnn"); s.add_argument("--archs"); s.add_argument("--drug")
     s = sub.add_parser("ask"); s.add_argument("question"); s.add_argument("--no-llm", action="store_true")
     s = sub.add_parser("design", help="suggest next formulations to try"); s.add_argument("--drug", required=True); s.add_argument("--objective", default="ee_pct"); s.add_argument("--minimize", action="store_true"); s.add_argument("--constraint", action="append", help="target:min:max, repeatable, e.g. size_nm:100:200 or pdi::0.2"); s.add_argument("--fix", action="append", help="column=value to hold fixed, e.g. method=Nanoprecipitation"); s.add_argument("--n", type=int, default=10); s.add_argument("--candidates", type=int, default=2000); s.add_argument("--seed", type=int, default=0); s.add_argument("--input")
+    sub.add_parser("llm-check", help="test the extractor / grounder / judge model servers")
     s = sub.add_parser("demo"); s.add_argument("--n", type=int, default=400); s.add_argument("--offline", action="store_true", help="no model downloads / API calls")
     args = ap.parse_args(argv)
     cfg = load_config(args.config)
     {"collect": cmd_collect, "ingest": cmd_ingest, "extract": cmd_extract, "annotate": cmd_annotate,
      "eval-extraction": cmd_eval_extraction, "build-graph": cmd_build_graph,
      "embed-kge": cmd_embed_kge, "embed-chem": cmd_embed_chem, "train": cmd_train, "gnn": cmd_gnn,
-     "ask": cmd_ask, "design": cmd_design, "demo": cmd_demo}[args.cmd](cfg, args)
+     "ask": cmd_ask, "design": cmd_design, "llm-check": cmd_llm_check, "demo": cmd_demo}[args.cmd](cfg, args)
 
 
 if __name__ == "__main__":

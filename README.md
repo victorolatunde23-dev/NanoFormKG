@@ -27,7 +27,9 @@ Heavy dependencies are optional extras, imported only when a stage needs them:
 |---|---|
 | `pdf` | PyMuPDF, pdfplumber, camelot, tabula-py |
 | `ner` | SciSpacy, BioBERT / PubMedBERT (transformers) |
-| `llm` | LLM extraction with Claude (Anthropic SDK) |
+| `llm` | open-weight LLMs via Ollama / vLLM / any OpenAI-compatible server (no extra packages) |
+| `llm-local` | open-weight LLMs in-process with Hugging Face transformers |
+| `claude` | optional: Claude (Anthropic SDK) for any LLM role |
 | `graph` | Neo4j export, PyVis |
 | `kge` | PyKEEN (TransE, RotatE, ComplEx), node2vec |
 | `chem` | ChemBERTa, PubChem lookup, RDKit fingerprints |
@@ -68,9 +70,43 @@ Each LLM row also carries `evidence` (the verbatim sentence the values came from
 automatically: `verified` is true only when every number and the quote are found in the paper's
 text; otherwise `verification_notes` says what was missing. Review unverified rows first.
 
-**Re-extraction cost.** The extraction prompt changed (new fields + evidence), so cached LLM results
-from the earlier prompt are not reused: `extract --backends rules,llm` calls the API again for every
-paper. Run it on a subset first if credit is limited.
+### Open-weight LLM committee
+
+LLM extraction runs three open-weight models from different families, each with one job:
+
+| Role | Default (Ollama) | Job |
+|---|---|---|
+| extractor (main) | `qwen3:30b` (Qwen3-30B-A3B) | reads the paper and tables, proposes formulations with an evidence quote |
+| grounder (verifier) | `gemma3:27b` (Gemma 3 27B) | for every extracted fact, quotes the exact span of the paper that states it and marks it supported, unsupported or contradicted (with the paper's value) |
+| judge | `gpt-oss:20b` (reasoning) | sees candidates, the grounding audit, automatic checks and the paper's tables; decides accept / revise / reject per formulation |
+
+The grounder's quotes are checked in code: a quote that is not verbatim in the paper, or does not
+contain the value, does not count as support. The judge may only correct a value to one the grounder
+found (and quoted) in the paper. Rejected candidates are dropped; every decision is logged in
+`data/entities/llm_audit.jsonl` and shown in the dashboard's Extraction QA tab. New columns:
+`grounding_flags`, `judge_decision`, `judge_rationale`. In Graph-RAG, the extractor writes the answer
+and the grounder lists claims the retrieved evidence does not support.
+
+Setup on a GPU workstation (Windows or Linux) with [Ollama](https://ollama.com):
+
+```bash
+ollama pull qwen3:30b
+ollama pull gemma3:27b
+ollama pull gpt-oss:20b
+nanoformkg llm-check                       # each role answers a tiny extraction test
+nanoformkg extract --backends rules,llm
+```
+
+The defaults fit a 24 GB GPU (Ollama loads one model at a time). For 12-16 GB use `qwen3:8b`,
+`gemma3:12b`, `gpt-oss:20b`. For throughput, serve the models with vLLM and set
+`provider: openai`, `base_url: http://localhost:8000/v1` and the Hugging Face ids
+(`Qwen/Qwen3-30B-A3B-Instruct-2507`, `google/gemma-3-27b-it`, `openai/gpt-oss-20b`). Hosted
+OpenAI-compatible endpoints work too (`api_key_env: HF_TOKEN`, for example). Any role can be swapped
+for any model in `configs/default.yaml` under `llm.roles`; `llm.committee: false` runs the extractor
+alone. Check each model's licence (Gemma has its own terms) before publishing derived data.
+
+The cache (`data/entities/llm_cache.json`) records which models produced it; changing a model or the
+prompt re-extracts those papers.
 
 ### Design: what to try next
 
@@ -87,8 +123,8 @@ variable fixed. Suggestions are hypotheses to test, then add the results and ret
 `hf auth login` (or set `HF_TOKEN`). Without access, `train` skips TabPFN with a warning.
 
 Settings live in [`configs/default.yaml`](configs/default.yaml); pass `--config my.yaml` to override.
-LLM stages use `claude-opus-5-5` and read `ANTHROPIC_API_KEY`; without it they fall back to
-rules-only extraction and evidence-only answers. Neo4j reads `NEO4J_PASSWORD`.
+LLM stages use the open-weight committee configured under `llm:` (see above); `ask` falls back to an
+evidence-only answer when no model server is reachable. Neo4j reads `NEO4J_PASSWORD`.
 
 ## Layout
 
@@ -107,6 +143,7 @@ NanoFormKG/
 │   ├── rag/         Stage 10 Graph-RAG (KG + vector retrieval + LLM)
 │   ├── foundation/  Stage 11 Masked Formulation Modeling (skeleton, future work)
 │   ├── design/      Bayesian-optimisation formulation suggestions
+│   ├── llm/         open-weight model clients + extractor / grounder / judge committee
 │   ├── evaluation/  metrics (regression, extraction P/R/F1 vs gold set, ranking)
 │   ├── synthetic.py SYNTHETIC demo data generator
 │   └── cli.py       `nanoformkg` command
@@ -126,8 +163,8 @@ Each paper is stored as `{"paper_id", "title", "abstract", "full_text", ...}`.
 zeta, EE, drug loading, sonication time, pH, temperature, mixing rate) always runs. SciSpacy and
 transformer NER are pluggable; base BioBERT/PubMedBERT checkpoints need fine-tuning on formulation
 labels first (`silver_bio_tags` produces silver BIO data from the rule NER). The LLM extractor
-sends the spec's prompt ("... Return JSON only.") with a JSON schema constraint, so responses always
-parse.
+sends the spec's prompt ("... Return JSON only.") with a JSON schema constraint (Ollama `format`,
+vLLM `response_format`), strips reasoning traces and retries once on invalid JSON.
 
 **3. Tables.** Headers are mapped to `Drug, Polymer, Surfactant, Method, DrugConc, PolymerConc, Size,
 PDI, Zeta, EE`; values such as `152.3 ± 4.1 nm` or `1.2 µm` are parsed; components missing from the
@@ -170,8 +207,8 @@ expected EE for any Drug-Polymer pair, including unseen pairs (`predict_ee`, `ra
 `ACHIEVES_EE` edges are hidden from message passing.
 
 **10. Graph-RAG.** Question -> entity linking -> KG facts and matching formulations -> vector
-retrieval over paper chunks (FAISS, ChromaDB or NumPy; bge/e5 or TF-IDF) -> Claude answer with
-paper citations. Without an LLM it returns the evidence.
+retrieval over paper chunks (FAISS, ChromaDB or NumPy; bge/e5 or TF-IDF) -> answer from the main
+open-weight model with paper citations, claim-checked by the grounder. Without an LLM it returns the evidence.
 
 **11. Foundation model (future work).** Formulation tokenizer (`[Doxorubicin] [PLGA] [PVA]
 [Nanoprecipitation] [DrugConc=5-10mg] ...`), BERT-style masking and a minimal Masked Formulation

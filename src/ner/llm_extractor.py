@@ -1,19 +1,19 @@
 """LLM-based structured extraction of formulations from paper text (Stage 2, "LLM extraction").
 
-Default backend is the Anthropic API (Claude Opus 5.5) with a JSON schema output constraint, so the
-response is always valid JSON. Any other backend can be plugged in by passing ``complete_fn``: a
+The extractor is the *main* role of the open-weight model committee (see ``nanoformkg.llm``): any
+``ChatClient`` (Ollama, vLLM / OpenAI-compatible server, local transformers, or Claude) is asked for
+JSON constrained to ``FORMULATION_SCHEMA``. For tests or custom backends, pass ``complete_fn``: a
 callable taking a prompt string and returning the model's JSON text.
 """
 
 from __future__ import annotations
 
-import json
-import os
 import re
 from collections.abc import Callable
 
+from ..llm.clients import ChatClient, chat_json, parse_json_response  # noqa: F401  (re-exported)
 from ..schema import Formulation
-from ..utils import get_logger, optional_import
+from ..utils import get_logger
 from .lexicon import normalize
 
 log = get_logger(__name__)
@@ -127,65 +127,34 @@ def verify_formulation(f: Formulation, source_text: str) -> Formulation:
     return f
 
 
-def anthropic_complete_fn(model: str = "claude-opus-5-5", effort: str = "low",
-                          max_tokens: int = 4000, schema: dict | None = FORMULATION_SCHEMA) -> Callable[[str], str]:
-    """Build a ``complete_fn`` backed by the Anthropic Messages API.
-
-    Credentials are resolved by the SDK (``ANTHROPIC_API_KEY`` or an ``ant auth login`` profile).
-    Server-side refusal fallbacks are enabled so a declined request is retried on a fallback model.
-    """
-    anthropic = optional_import("anthropic", "llm")
-    client = anthropic.Anthropic()
-
-    def complete(prompt: str) -> str:
-        output_config: dict = {"effort": effort}
-        if schema is not None:
-            output_config["format"] = {"type": "json_schema", "schema": schema}
-        response = client.beta.messages.create(
-            model=model,
-            max_tokens=max_tokens,
-            betas=["server-side-fallback-2026-07-01"],
-            extra_body={"fallbacks": "default"},  # works on SDK versions without a typed `fallbacks` arg
-            output_config=output_config,
-            messages=[{"role": "user", "content": prompt}],
-        )
-        if response.stop_reason == "refusal":
-            raise RuntimeError("LLM declined the extraction request")
-        return next(b.text for b in response.content if b.type == "text")
-
-    return complete
+EXTRACTION_SYSTEM = ("You are a meticulous scientific data curator. You extract only what a paper states "
+                     "and you answer with JSON only.")
 
 
-def parse_json_response(text: str) -> dict:
-    """Parse JSON from a model response, tolerating code fences and surrounding prose."""
-    text = text.strip()
-    fenced = re.search(r"```(?:json)?\s*(.*?)```", text, re.DOTALL)
-    if fenced:
-        text = fenced.group(1)
-    try:
-        return json.loads(text)
-    except json.JSONDecodeError:
-        start = min([i for i in (text.find("{"), text.find("[")) if i >= 0], default=-1)
-        if start < 0:
-            raise
-        return json.loads(text[start:])
+class _FunctionClient:
+    """Adapts a plain ``prompt -> text`` callable to the ``ChatClient`` interface."""
+
+    def __init__(self, fn: Callable[[str], str], name: str = "custom"):
+        self.fn, self.name = fn, name
+
+    def chat(self, system: str, prompt: str, schema: dict | None = None) -> str:
+        return self.fn(prompt)
 
 
 class LLMExtractor:
-    def __init__(self, complete_fn: Callable[[str], str] | None = None, max_chars: int = 60000, **llm_kwargs):
-        if complete_fn is None:
-            if not (os.environ.get("ANTHROPIC_API_KEY") or os.environ.get("ANTHROPIC_AUTH_TOKEN")):
-                log.warning("No ANTHROPIC_API_KEY set; the SDK will try other configured credentials.")
-            complete_fn = anthropic_complete_fn(**llm_kwargs)
-        self.complete_fn = complete_fn
+    def __init__(self, client: ChatClient | None = None, max_chars: int = 60000,
+                 complete_fn: Callable[[str], str] | None = None):
+        if client is None and complete_fn is None:
+            raise ValueError("LLMExtractor needs a ChatClient (see nanoformkg.llm.build_roles) or complete_fn")
+        self.client = client or _FunctionClient(complete_fn)
         self.max_chars = max_chars
 
     def extract(self, text: str, paper_id: str | None = None) -> list[Formulation]:
         if len(text) > self.max_chars:
             log.warning("Paper %s has %d chars; sending the first %d (raise ner.llm.max_chars to send more).",
                         paper_id, len(text), self.max_chars)
-        raw = self.complete_fn(EXTRACTION_PROMPT.format(text=text[: self.max_chars]))
-        data = parse_json_response(raw)
+        data = chat_json(self.client, EXTRACTION_SYSTEM, EXTRACTION_PROMPT.format(text=text[: self.max_chars]),
+                         FORMULATION_SCHEMA)
         items = data.get("formulations", data) if isinstance(data, dict) else data
         out = []
         for i, item in enumerate(items or []):
