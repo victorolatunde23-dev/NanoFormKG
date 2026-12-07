@@ -76,7 +76,7 @@ rag:
 llm:
   ollama_host: http://localhost:11434
   committee: true          # false: extractor only (faster, no grounding or judging)
-  max_chars: 60000         # paper text sent per call (~15k tokens); keep num_ctx above it
+  max_chars: 60000         # paper text per call (~17k tokens); num_ctx must hold it + max_tokens + instructions
   roles:
     extractor:             # main LLM: reads the paper, proposes formulations with evidence quotes
       provider: ollama
@@ -93,5 +93,5 @@ llm:
       provider: ollama
       model: gpt-oss:20b   # gpt-oss-20b: reasoning model, sees candidates + audit, not the whole paper
       think: medium
-      num_ctx: 16384
+      num_ctx: 32768
       max_tokens: 8192

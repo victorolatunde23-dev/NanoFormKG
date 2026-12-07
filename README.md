@@ -1,5 +1,7 @@
 # NanoFormKG
 
+[![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/victorolatunde23-dev/NanoFormKG/blob/main/notebooks/colab_open_weight_pipeline.ipynb)
+
 **A knowledge graph-enhanced platform for nanoparticle formulation discovery.**
 
 NanoFormKG mines nanoparticle formulation papers, builds a knowledge graph of drugs, polymers,
@@ -86,6 +88,14 @@ found (and quoted) in the paper. Rejected candidates are dropped; every decision
 `data/entities/llm_audit.jsonl` and shown in the dashboard's Extraction QA tab. New columns:
 `grounding_flags`, `judge_decision`, `judge_rationale`. In Graph-RAG, the extractor writes the answer
 and the grounder lists claims the retrieved evidence does not support.
+
+**No local GPU?** The [Colab notebook](https://colab.research.google.com/github/victorolatunde23-dev/NanoFormKG/blob/main/notebooks/colab_open_weight_pipeline.ipynb) runs the whole pipeline on a Colab GPU:
+it installs Ollama, picks models that fit the GPU it gets (T4: `qwen3:8b`, `gemma3:12b`, `gpt-oss:20b`;
+L4 / A100: the full-size defaults), runs `llm-check`, then collect -> extract -> train -> design, and
+keeps data and the LLM cache in your Google Drive so a disconnect loses nothing. The repository is
+private, so Colab needs a read-only GitHub token stored as the Colab secret `GITHUB_TOKEN` (the
+notebook explains how), and opening it from the badge needs Colab's GitHub authorisation with
+"include private repos" ticked.
 
 Setup on a GPU workstation (Windows or Linux) with [Ollama](https://ollama.com):
 

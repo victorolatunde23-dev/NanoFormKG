@@ -210,3 +210,23 @@ def test_rag_answer_is_checked():
     ans = rag.ask("Which polymer gives the best EE for curcumin?")
     assert "Not supported by the retrieved evidence" in ans.answer and "PCL gives 99% EE" in ans.answer
     assert len(ans.claims) == 2
+
+
+def test_config_from_env(tmp_path, monkeypatch):
+    from nanoformkg.config import load_config
+    p = tmp_path / "c.yaml"
+    p.write_text("llm:\n  roles:\n    extractor:\n      model: qwen3:8b\n")
+    monkeypatch.setenv("NFK_CONFIG", str(p))
+    cfg = load_config()
+    assert cfg.get("llm.roles.extractor.model") == "qwen3:8b"
+    assert cfg.get("llm.roles.grounder.model") == "gemma3:27b"   # defaults kept
+
+
+def test_colab_notebook_is_valid():
+    import json
+    from pathlib import Path
+    nb = json.loads((Path(__file__).parent.parent / "notebooks" / "colab_open_weight_pipeline.ipynb").read_text())
+    src = "\n".join("".join(c["source"]) for c in nb["cells"])
+    assert nb["metadata"]["accelerator"] == "GPU"
+    for needle in ("ollama pull", "llm-check", "extract --backends rules,llm", "GITHUB_TOKEN", "configs/colab.yaml"):
+        assert needle in src
